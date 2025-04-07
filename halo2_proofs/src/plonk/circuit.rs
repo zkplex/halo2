@@ -505,6 +505,12 @@ pub enum Expression<F> {
     Product(Box<Expression<F>>, Box<Expression<F>>),
     /// This is a scaled polynomial
     Scaled(Box<Expression<F>>, F),
+    /// This is the LessThan node for two polynomials
+    LessThan(Box<Expression<F>>, Box<Expression<F>>),
+    /// This is the Equal node for two polynomials
+    Equal(Box<Expression<F>>, Box<Expression<F>>),
+    /// This is the NOT node for polynomial
+    Not(Box<Expression<F>>),
 }
 
 impl<F: Field> Expression<F> {
@@ -522,6 +528,9 @@ impl<F: Field> Expression<F> {
         sum: &impl Fn(T, T) -> T,
         product: &impl Fn(T, T) -> T,
         scaled: &impl Fn(T, F) -> T,
+        less_than: &impl Fn(T, T) -> T,
+        equal: &impl Fn(T, T) -> T,
+        not: &impl Fn(T) -> T,
     ) -> T {
         match self {
             Expression::Constant(scalar) => constant(*scalar),
@@ -540,6 +549,9 @@ impl<F: Field> Expression<F> {
                     sum,
                     product,
                     scaled,
+                    less_than,
+                    equal,
+                    not,
                 );
                 negated(a)
             }
@@ -554,6 +566,9 @@ impl<F: Field> Expression<F> {
                     sum,
                     product,
                     scaled,
+                    less_than,
+                    equal,
+                    not,
                 );
                 let b = b.evaluate(
                     constant,
@@ -565,6 +580,9 @@ impl<F: Field> Expression<F> {
                     sum,
                     product,
                     scaled,
+                    less_than,
+                    equal,
+                    not,
                 );
                 sum(a, b)
             }
@@ -579,6 +597,9 @@ impl<F: Field> Expression<F> {
                     sum,
                     product,
                     scaled,
+                    less_than,
+                    equal,
+                    not,
                 );
                 let b = b.evaluate(
                     constant,
@@ -590,6 +611,9 @@ impl<F: Field> Expression<F> {
                     sum,
                     product,
                     scaled,
+                    less_than,
+                    equal,
+                    not,
                 );
                 product(a, b)
             }
@@ -604,8 +628,90 @@ impl<F: Field> Expression<F> {
                     sum,
                     product,
                     scaled,
+                    less_than,
+                    equal,
+                    not,
                 );
                 scaled(a, *f)
+            }
+            Expression::LessThan(a, b) => {
+                let a = a.evaluate(
+                    constant,
+                    selector_column,
+                    fixed_column,
+                    advice_column,
+                    instance_column,
+                    negated,
+                    sum,
+                    product,
+                    scaled,
+                    less_than,
+                    equal,
+                    not,
+                );
+                let b = b.evaluate(
+                    constant,
+                    selector_column,
+                    fixed_column,
+                    advice_column,
+                    instance_column,
+                    negated,
+                    sum,
+                    product,
+                    scaled,
+                    less_than,
+                    equal,
+                    not,
+                );
+                less_than(a, b)
+            }
+            Expression::Equal(a, b) => {
+                let a = a.evaluate(
+                    constant,
+                    selector_column,
+                    fixed_column,
+                    advice_column,
+                    instance_column,
+                    negated,
+                    sum,
+                    product,
+                    scaled,
+                    less_than,
+                    equal,
+                    not,
+                );
+                let b = b.evaluate(
+                    constant,
+                    selector_column,
+                    fixed_column,
+                    advice_column,
+                    instance_column,
+                    negated,
+                    sum,
+                    product,
+                    scaled,
+                    less_than,
+                    equal,
+                    not,
+                );
+                equal(a, b)
+            }
+            Expression::Not(poly) => {
+                let poly = poly.evaluate(
+                    constant,
+                    selector_column,
+                    fixed_column,
+                    advice_column,
+                    instance_column,
+                    negated,
+                    sum,
+                    product,
+                    scaled,
+                    less_than,
+                    equal,
+                    not,
+                );
+                not(poly)
             }
         }
     }
@@ -622,6 +728,9 @@ impl<F: Field> Expression<F> {
             Expression::Sum(a, b) => max(a.degree(), b.degree()),
             Expression::Product(a, b) => a.degree() + b.degree(),
             Expression::Scaled(poly, _) => poly.degree(),
+            Expression::LessThan(a, b) => max(a.degree(), b.degree()),
+            Expression::Equal(a, b) => max(a.degree(), b.degree()),
+            Expression::Not(poly) => poly.degree(),
         }
     }
 
@@ -642,6 +751,9 @@ impl<F: Field> Expression<F> {
             &|a, b| a || b,
             &|a, b| a || b,
             &|a, _| a,
+            &|a, b| a || b,
+            &|a, b| a || b,
+            &|a| a,
         )
     }
 
@@ -669,7 +781,34 @@ impl<F: Field> Expression<F> {
             &op,
             &op,
             &|a, _| a,
+            &op,
+            &op,
+            &|a| a,
         )
+    }
+
+    /// Returns LessThan expression for this and target polynomials
+    pub fn less_than(self, rhs: Expression<F>) -> Expression<F> {
+        if self.contains_simple_selector() || rhs.contains_simple_selector() {
+            panic!("attempted to use a simple selector in an LessThan logic");
+        }
+        Expression::LessThan(Box::new(self), Box::new(rhs))
+    }
+
+    /// Returns Equals expression for this and target polynomials
+    pub fn equal(self, rhs: Expression<F>) -> Expression<F> {
+        if self.contains_simple_selector() || rhs.contains_simple_selector() {
+            panic!("attempted to use a simple selector in an Equals logic");
+        }
+        Expression::Equal(Box::new(self), Box::new(rhs))
+    }
+
+    /// Returns Not expression for polynomial
+    pub fn not(self) -> Expression<F> {
+        if self.contains_simple_selector() {
+            panic!("attempted to use a simple selector in an Not logic");
+        }
+        Expression::Not(Box::new(self))
     }
 }
 
@@ -715,6 +854,9 @@ impl<F: std::fmt::Debug> std::fmt::Debug for Expression<F> {
             Expression::Scaled(poly, scalar) => {
                 f.debug_tuple("Scaled").field(poly).field(scalar).finish()
             }
+            Expression::LessThan(a, b) => f.debug_tuple("LessThan").field(a).field(b).finish(),
+            Expression::Equal(a, b) => f.debug_tuple("Equal").field(a).field(b).finish(),
+            Expression::Not(poly) => f.debug_tuple("Not").field(poly).finish(),
         }
     }
 }
@@ -1320,6 +1462,9 @@ impl<F: Field> ConstraintSystem<F> {
                 &|a, b| a + b,
                 &|a, b| a * b,
                 &|a, f| a * f,
+                &|a, b| a.less_than(b),
+                &|a, b| a.equal(b),
+                &|a| a.not(),
             );
         }
 

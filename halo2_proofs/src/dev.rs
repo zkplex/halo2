@@ -1,11 +1,12 @@
 //! Tools for developing circuits.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
 use std::ops::{Add, Mul, Neg, Range};
 
-use ff::Field;
+use ff::{Field, PrimeField};
 
 use crate::plonk::Assigned;
 use crate::{
@@ -88,6 +89,63 @@ enum CellValue<F: Field> {
 enum Value<F: Field> {
     Real(F),
     Poison,
+}
+
+impl<F: PrimeField> Value<F> {
+    pub(crate) fn compare_little_endian(a: &[u8], b: &[u8], len: usize) -> Ordering {
+        for i in (0..len).rev() {
+            match a[i].cmp(&b[i]) {
+                Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        }
+        Ordering::Equal
+    }
+
+    fn less_than(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Value::Real(a), Value::Real(b)) => Value::Real({
+                let a_repr = a.to_repr();
+                let b_repr = b.to_repr();
+                let a_bytes = a_repr.as_ref();
+                let b_bytes = b_repr.as_ref();
+                match Self::compare_little_endian(a_bytes, b_bytes, 32) {
+                    Ordering::Less => F::ONE,
+                    _ => F::ZERO,
+                }
+            }),
+            _ => Value::Poison,
+        }
+    }
+
+    fn equal(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Value::Real(a), Value::Real(b)) => Value::Real({
+                let a_repr = a.to_repr();
+                let b_repr = b.to_repr();
+                let a_bytes = a_repr.as_ref();
+                let b_bytes = b_repr.as_ref();
+                match Self::compare_little_endian(a_bytes, b_bytes, 32) {
+                    Ordering::Equal => F::ONE,
+                    _ => F::ZERO,
+                }
+            }),
+            _ => Value::Poison,
+        }
+    }
+
+    fn not(self) -> Self {
+        match self {
+            Value::Real(a) => Value::Real({
+                if a == F::ZERO {
+                     F::ONE
+                } else {
+                    F::ZERO
+                }
+            }),
+            _ => Value::Poison,
+        }
+    }
 }
 
 impl<F: Field> From<CellValue<F>> for Value<F> {
@@ -479,7 +537,7 @@ impl<F: Field> Assignment<F> for MockProver<F> {
     }
 }
 
-impl<F: Field + Ord> MockProver<F> {
+impl<F: PrimeField + Ord> MockProver<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit, collecting data
     /// about the constraints and their assignments.
     pub fn run<ConcreteCircuit: Circuit<F>>(
@@ -660,6 +718,9 @@ impl<F: Field + Ord> MockProver<F> {
                                 &|a, b| a + b,
                                 &|a, b| a * b,
                                 &|a, scalar| a * scalar,
+                                &|a, b| a.less_than(b),
+                                &|a, b| a.equal(b),
+                                &|a| a.not(),
                             ) {
                                 Value::Real(x) if x.is_zero_vartime() => None,
                                 Value::Real(_) => Some(VerifyFailure::ConstraintNotSatisfied {
@@ -742,6 +803,9 @@ impl<F: Field + Ord> MockProver<F> {
                             &|a, b| a + b,
                             &|a, b| a * b,
                             &|a, scalar| a * scalar,
+                            &|a, b| a.less_than(b),
+                            &|a, b| a.equal(b),
+                            &|a| a.not(),
                         )
                     };
 

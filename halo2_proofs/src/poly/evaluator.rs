@@ -1,3 +1,6 @@
+use ff::WithSmallOrderMulGroup;
+use group::ff::Field;
+use std::cmp::Ordering;
 use std::{
     cmp, fmt,
     hash::{Hash, Hasher},
@@ -5,9 +8,6 @@ use std::{
     ops::{Add, Mul, MulAssign, Neg, Sub},
     sync::Arc,
 };
-
-use ff::WithSmallOrderMulGroup;
-use group::ff::Field;
 
 use super::{
     Basis, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
@@ -204,6 +204,69 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
                 Ast::ConstantTerm(scalar) => {
                     B::constant_term(ctx.poly_len, ctx.chunk_size, ctx.chunk_index, *scalar)
                 }
+                Ast::LessThan(a, b) => {
+                    fn compare_little_endian(a: &[u8], b: &[u8], len: usize) -> Ordering {
+                        for i in (0..len).rev() {
+                            match a[i].cmp(&b[i]) {
+                                Ordering::Equal => continue,
+                                non_eq => return non_eq,
+                            }
+                        }
+                        Ordering::Equal
+                    }
+
+                    let mut lhs = recurse(a, ctx);
+                    let rhs = recurse(b, ctx);
+                    for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
+                        let lhs_repr = lhs.to_repr();
+                        let rhs_repr = rhs.to_repr();
+                        let lhs_bytes = lhs_repr.as_ref();
+                        let rhs_bytes = rhs_repr.as_ref();
+                        *lhs = match compare_little_endian(lhs_bytes, rhs_bytes, 32) {
+                            Ordering::Less => F::ONE,
+                            _ => F::ZERO,
+                        };
+                    }
+                    lhs
+                }
+                Ast::Equal(a, b) => {
+                    fn compare_little_endian(a: &[u8], b: &[u8], len: usize) -> Ordering {
+                        for i in (0..len).rev() {
+                            match a[i].cmp(&b[i]) {
+                                Ordering::Equal => continue,
+                                non_eq => return non_eq,
+                            }
+                        }
+                        Ordering::Equal
+                    }
+
+                    let mut lhs = recurse(a, ctx);
+                    let rhs = recurse(b, ctx);
+                    for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
+                        let lhs_repr = lhs.to_repr();
+                        let rhs_repr = rhs.to_repr();
+                        let lhs_bytes = lhs_repr.as_ref();
+                        let rhs_bytes = rhs_repr.as_ref();
+                        *lhs = match compare_little_endian(lhs_bytes, rhs_bytes, 32) {
+                            Ordering::Equal => F::ONE,
+                            _ => F::ZERO,
+                        };
+                    }
+                    lhs
+                }
+                Ast::Not(a) => {
+                    let mut lhs = recurse(a, ctx);
+                    for lhs in lhs.iter_mut() {
+                        *lhs = {
+                            if (*lhs).eq(&F::ZERO) {
+                                F::ONE
+                            } else {
+                                F::ZERO
+                            }
+                        };
+                    }
+                    lhs
+                }
             }
         }
 
@@ -265,6 +328,9 @@ pub(crate) enum Ast<E, F: Field, B: Basis> {
     ///
     /// The field element is the same in both the standard and evaluation bases.
     ConstantTerm(F),
+    LessThan(Arc<Ast<E, F, B>>, Arc<Ast<E, F, B>>),
+    Equal(Arc<Ast<E, F, B>>, Arc<Ast<E, F, B>>),
+    Not(Arc<Ast<E, F, B>>),
 }
 
 impl<E, F: Field, B: Basis> Ast<E, F, B> {
@@ -287,6 +353,9 @@ impl<E, F: Field, B: Basis> fmt::Debug for Ast<E, F, B> {
                 .finish(),
             Self::LinearTerm(x) => f.debug_tuple("LinearTerm").field(x).finish(),
             Self::ConstantTerm(x) => f.debug_tuple("ConstantTerm").field(x).finish(),
+            Self::LessThan(lhs, rhs) => f.debug_tuple("LessThan").field(lhs).field(rhs).finish(),
+            Self::Equal(lhs, rhs) => f.debug_tuple("Equal").field(lhs).field(rhs).finish(),
+            Self::Not(lhs) => f.debug_tuple("Not").field(lhs).finish(),
         }
     }
 }
@@ -300,6 +369,18 @@ impl<E, F: Field, B: Basis> From<AstLeaf<E, B>> for Ast<E, F, B> {
 impl<E, F: Field, B: Basis> Ast<E, F, B> {
     pub(crate) fn one() -> Self {
         Self::ConstantTerm(F::ONE)
+    }
+
+    pub(crate) fn less_than(self, other: Self) -> Ast<E, F, B> {
+        Ast::LessThan(Arc::new(self), Arc::new(other))
+    }
+
+    pub(crate) fn equal(self, other: Self) -> Ast<E, F, B> {
+        Ast::Equal(Arc::new(self), Arc::new(other))
+    }
+
+    pub(crate) fn not(self) -> Ast<E, F, B> {
+        Ast::Not(Arc::new(self))
     }
 }
 

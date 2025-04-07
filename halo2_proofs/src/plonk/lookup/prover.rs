@@ -130,6 +130,9 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
                         &|a, b| a + b,
                         &|a, b| a * b,
                         &|a, scalar| a * scalar,
+                        &|a, b| a.less_than(b),
+                        &|a, b| a.equal(b),
+                        &|a| a.not(),
                     )
                 })
                 .collect();
@@ -159,6 +162,9 @@ impl<F: WithSmallOrderMulGroup<3>> Argument<F> {
                         &|a, b| a + b,
                         &|a, b| a * b,
                         &|a, scalar| a * scalar,
+                        &|a, b| a.less_than(b),
+                        &|a, b| a.equal(b),
+                        &|a| a.not(),
                     )
                 })
                 .collect();

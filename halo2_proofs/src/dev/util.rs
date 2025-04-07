@@ -156,6 +156,15 @@ pub(super) fn cell_values<'a, F: Field>(
             a
         },
         &|a, _| a,
+        &|mut a, mut b| {
+            a.append(&mut b);
+            a
+        },
+        &|mut a, mut b| {
+            a.append(&mut b);
+            a
+        },
+        &|a| a,
     );
     cell_values.into_iter().collect()
 }

@@ -574,6 +574,9 @@ pub fn create_proof<
                                 &|a, b| a + b,
                                 &|a, b| a * b,
                                 &|a, scalar| a * scalar,
+                                &|a, b| a.less_than(b),
+                                &|a, b| a.equal(b),
+                                &|a| a.not(),
                             )
                         })
                     }))

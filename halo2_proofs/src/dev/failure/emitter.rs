@@ -160,5 +160,14 @@ pub(super) fn expression_to_string<F: Field>(
                 format!("{} * {}", a, util::format_value(s))
             }
         },
+        &|a, b| {
+            format!("{} < {}", a, b)
+        },
+        &|a, b| {
+            format!("{} == {}", a, b)
+        },
+        &|a| {
+            format!("!{}", a)
+        },
     )
 }

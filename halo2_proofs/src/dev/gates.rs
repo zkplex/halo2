@@ -96,6 +96,9 @@ pub struct CircuitGates {
     total_negations: usize,
     total_additions: usize,
     total_multiplications: usize,
+    total_less_than: usize,
+    total_equal: usize,
+    total_not: usize,
 }
 
 impl CircuitGates {
@@ -149,6 +152,9 @@ impl CircuitGates {
                                     format!("{} * {}", a, util::format_value(s))
                                 }
                             },
+                            &|a, b| format!("{} < {}", a, b),
+                            &|a, b| format!("{} == {}", a, b),
+                            &|a| format!("!{}", a),
                         ),
                         queries: constraint.evaluate(
                             &|_| BTreeSet::default(),
@@ -178,39 +184,65 @@ impl CircuitGates {
                                 a
                             },
                             &|a, _| a,
+                            &|mut a, mut b| {
+                                a.append(&mut b);
+                                a
+                            },
+                            &|mut a, mut b| {
+                                a.append(&mut b);
+                                a
+                            },
+                            &|a| a,
                         ),
                     })
                     .collect(),
             })
             .collect();
 
-        let (total_negations, total_additions, total_multiplications) = cs
+        let (total_negations, total_additions, total_multiplications, total_less_than, total_equal, total_not) = cs
             .gates
             .iter()
             .flat_map(|gate| {
                 gate.polynomials().iter().map(|poly| {
                     poly.evaluate(
-                        &|_| (0, 0, 0),
-                        &|_| (0, 0, 0),
-                        &|_| (0, 0, 0),
-                        &|_| (0, 0, 0),
-                        &|_| (0, 0, 0),
-                        &|(a_n, a_a, a_m)| (a_n + 1, a_a, a_m),
-                        &|(a_n, a_a, a_m), (b_n, b_a, b_m)| (a_n + b_n, a_a + b_a + 1, a_m + b_m),
-                        &|(a_n, a_a, a_m), (b_n, b_a, b_m)| (a_n + b_n, a_a + b_a, a_m + b_m + 1),
-                        &|(a_n, a_a, a_m), _| (a_n, a_a, a_m + 1),
+                        &|_| (0, 0, 0, 0, 0, 0),
+                        &|_| (0, 0, 0, 0, 0, 0),
+                        &|_| (0, 0, 0, 0, 0, 0),
+                        &|_| (0, 0, 0, 0, 0, 0),
+                        &|_| (0, 0, 0, 0, 0, 0),
+                        &|(a_n, a_a, a_m, a_lt, a_eq, a_not)| (a_n + 1, a_a, a_m, a_lt, a_eq, a_not),
+                        &|(a_n, a_a, a_m, a_lt, a_eq, a_not), (b_n, b_a, b_m, b_lt, b_eq, b_not)| {
+                            (a_n + b_n, a_a + b_a + 1, a_m + b_m, a_lt + b_lt, a_eq + b_eq, a_not + b_not)
+                        },
+                        &|(a_n, a_a, a_m, a_lt, a_eq, a_not), (b_n, b_a, b_m, b_lt, b_eq, b_not)| {
+                            (a_n + b_n, a_a + b_a, a_m + b_m + 1, a_lt + b_lt, a_eq + b_eq, a_not + b_not)
+                        },
+                        &|(a_n, a_a, a_m, a_lt, a_eq, a_not), _| (a_n, a_a, a_m + 1, a_lt, a_eq, a_not),
+                        &|(a_n, a_a, a_m, a_lt, a_eq, a_not), (b_n, b_a, b_m, b_lt, b_eq, b_not)| {
+                            (a_n + b_n, a_a + b_a, a_m + b_m, a_lt + b_lt + 1, a_eq + b_eq, a_not + b_not)
+                        },
+                        &|(a_n, a_a, a_m, a_lt, a_eq, a_not), (b_n, b_a, b_m, b_lt, b_eq, b_not)| {
+                            (a_n + b_n, a_a + b_a, a_m + b_m, a_lt + b_lt, a_eq + b_eq + 1, a_not + b_not)
+                        },
+                        &|(a_n, a_a, a_m, a_lt, a_eq, a_not)| (a_n, a_a, a_m, a_lt, a_eq, a_not + 1),
                     )
                 })
             })
-            .fold((0, 0, 0), |(acc_n, acc_a, acc_m), (n, a, m)| {
-                (acc_n + n, acc_a + a, acc_m + m)
-            });
+            .fold(
+                (0, 0, 0, 0, 0, 0),
+                |(acc_n, acc_a, acc_m, acc_lt, acc_eq, acc_not), (n, a, m, lt, eq, not)| {
+                    (acc_n + n, acc_a + a, acc_m + m, acc_lt + lt, acc_eq + eq, acc_not + not)
+                },
+            );
 
         CircuitGates {
             gates,
             total_negations,
             total_additions,
             total_multiplications,
+            total_less_than,
+            total_equal,
+            total_not,
         }
     }
 
@@ -273,6 +305,9 @@ impl fmt::Display for CircuitGates {
         )?;
         writeln!(f, "Total negations: {}", self.total_negations)?;
         writeln!(f, "Total additions: {}", self.total_additions)?;
-        writeln!(f, "Total multiplications: {}", self.total_multiplications)
+        writeln!(f, "Total multiplications: {}", self.total_multiplications)?;
+        writeln!(f, "Total less_than: {}", self.total_less_than)?;
+        writeln!(f, "Total equal: {}", self.total_equal)?;
+        writeln!(f, "Total not: {}", self.total_not)
     }
 }

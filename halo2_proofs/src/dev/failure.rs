@@ -69,6 +69,15 @@ impl FailureLocation {
                         a
                     },
                     &|a, _| a,
+                    &|mut a, mut b| {
+                        a.append(&mut b);
+                        a
+                    },
+                    &|mut a, mut b| {
+                        a.append(&mut b);
+                        a
+                    },
+                    &|a| a,
                 )
             })
             .collect();
@@ -424,6 +433,9 @@ fn render_lookup<F: Field>(
             &|_, _| panic!("no sums in table expressions"),
             &|_, _| panic!("no products in table expressions"),
             &|_, _| panic!("no scaling in table expressions"),
+            &|_, _| panic!("no `less_than` in table expressions"),
+            &|_, _| panic!("no `equal` in table expressions"),
+            &|_| panic!("no `not` in table expressions"),
         )
     });
 
@@ -489,6 +501,15 @@ fn render_lookup<F: Field>(
                 a
             },
             &|a, _| a,
+            &|mut a, mut b| {
+                a.append(&mut b);
+                a
+            },
+            &|mut a, mut b| {
+                a.append(&mut b);
+                a
+            },
+            &|a| a,
         );
 
         // Collect the necessary rendering information:

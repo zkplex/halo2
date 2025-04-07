@@ -238,6 +238,15 @@ pub fn verify_proof<
                                 &|a, b| a + &b,
                                 &|a, b| a * &b,
                                 &|a, scalar| a * &scalar,
+                                &|a, b| {
+                                    if a < b { C::Scalar::ONE } else { C::Scalar::ZERO }
+                                },
+                                &|a, b| {
+                                    if a == b { C::Scalar::ONE } else { C::Scalar::ZERO }
+                                },
+                                &|a| {
+                                    if a == C::Scalar::ZERO { C::Scalar::ONE } else { C::Scalar::ZERO }
+                                },
                             )
                         })
                     }))

@@ -1,6 +1,5 @@
 //! Tools for developing circuits.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::iter;
@@ -8,6 +7,7 @@ use std::ops::{Add, Mul, Neg, Range};
 
 use ff::{Field, PrimeField};
 
+use crate::plonk::field_comparison::{field_equal, field_less_than, field_not};
 use crate::plonk::Assigned;
 use crate::{
     circuit,
@@ -92,57 +92,23 @@ enum Value<F: Field> {
 }
 
 impl<F: PrimeField> Value<F> {
-    pub(crate) fn compare_little_endian(a: &[u8], b: &[u8], len: usize) -> Ordering {
-        for i in (0..len).rev() {
-            match a[i].cmp(&b[i]) {
-                Ordering::Equal => continue,
-                non_eq => return non_eq,
-            }
-        }
-        Ordering::Equal
-    }
-
     fn less_than(self, rhs: Self) -> Self {
         match (self, rhs) {
-            (Value::Real(a), Value::Real(b)) => Value::Real({
-                let a_repr = a.to_repr();
-                let b_repr = b.to_repr();
-                let a_bytes = a_repr.as_ref();
-                let b_bytes = b_repr.as_ref();
-                match Self::compare_little_endian(a_bytes, b_bytes, 32) {
-                    Ordering::Less => F::ONE,
-                    _ => F::ZERO,
-                }
-            }),
+            (Value::Real(a), Value::Real(b)) => Value::Real(field_less_than(&a, &b)),
             _ => Value::Poison,
         }
     }
 
     fn equal(self, rhs: Self) -> Self {
         match (self, rhs) {
-            (Value::Real(a), Value::Real(b)) => Value::Real({
-                let a_repr = a.to_repr();
-                let b_repr = b.to_repr();
-                let a_bytes = a_repr.as_ref();
-                let b_bytes = b_repr.as_ref();
-                match Self::compare_little_endian(a_bytes, b_bytes, 32) {
-                    Ordering::Equal => F::ONE,
-                    _ => F::ZERO,
-                }
-            }),
+            (Value::Real(a), Value::Real(b)) => Value::Real(field_equal(&a, &b)),
             _ => Value::Poison,
         }
     }
 
     fn not(self) -> Self {
         match self {
-            Value::Real(a) => Value::Real({
-                if a == F::ZERO {
-                     F::ONE
-                } else {
-                    F::ZERO
-                }
-            }),
+            Value::Real(a) => Value::Real(field_not(&a)),
             _ => Value::Poison,
         }
     }
@@ -980,6 +946,86 @@ impl<F: PrimeField + Ord> MockProver<F> {
             panic!("circuit was not satisfied");
         }
     }
+
+    /// Checks for potentially unsafe comparison operations in the circuit.
+    ///
+    /// This runs the static linter on the constraint system to detect comparison
+    /// operations (`less_than`, `equal`, `not`) that may lack proper range constraints.
+    ///
+    /// Returns a vector of warnings. An empty vector means no issues were detected.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use halo2_proofs::dev::MockProver;
+    /// use halo2_proofs::pasta::Fp;
+    ///
+    /// let prover = MockProver::<Fp>::run(k, &circuit, instance)?;
+    ///
+    /// // Check for unsafe comparisons
+    /// let warnings = prover.lint_comparisons();
+    /// if !warnings.is_empty() {
+    ///     eprintln!("⚠️  Found {} potentially unsafe comparisons:", warnings.len());
+    ///     for warning in warnings {
+    ///         eprintln!("  {}", warning);
+    ///     }
+    /// }
+    ///
+    /// // Then verify the circuit
+    /// prover.verify()?;
+    /// ```
+    pub fn lint_comparisons(&self) -> Vec<crate::plonk::lint::ComparisonLintWarning> {
+        self.cs.lint_comparisons()
+    }
+
+    /// Panics if the circuit has unsafe comparison operations.
+    ///
+    /// First checks for lint warnings, then checks if the circuit is satisfied.
+    /// Both checks are performed and reported before panicking.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use halo2_proofs::dev::MockProver;
+    /// use halo2_proofs::pasta::Fp;
+    ///
+    /// let prover = MockProver::<Fp>::run(k, &circuit, instance)?;
+    ///
+    /// // This will panic if there are unsafe comparisons OR verification failures
+    /// prover.assert_satisfied_and_safe();
+    /// ```
+    pub fn assert_satisfied_and_safe(&self) {
+        let warnings = self.lint_comparisons();
+        let has_warnings = !warnings.is_empty();
+
+        if has_warnings {
+            eprintln!("⚠️  Found {} potentially unsafe comparison(s):", warnings.len());
+            for warning in &warnings {
+                eprintln!("  {}", warning);
+            }
+            eprintln!();
+        }
+
+        let verify_result = self.verify();
+        let has_errors = verify_result.is_err();
+
+        if let Err(errs) = verify_result {
+            for err in errs {
+                err.emit(self);
+                eprintln!();
+            }
+        }
+
+        if has_warnings || has_errors {
+            if has_warnings && has_errors {
+                panic!("circuit has unsafe comparisons AND is not satisfied");
+            } else if has_warnings {
+                panic!("circuit has unsafe comparisons");
+            } else {
+                panic!("circuit was not satisfied");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1196,5 +1242,209 @@ mod tests {
                 }
             }])
         );
+    }
+
+    #[test]
+    fn unsafe_comparison_warning() {
+        const K: u32 = 4;
+
+        #[derive(Clone)]
+        struct UnsafeComparisonConfig {
+            a: Column<Advice>,
+            b: Column<Advice>,
+            result: Column<Advice>,
+            q: Selector,
+        }
+
+        struct UnsafeComparisonCircuit {}
+
+        impl Circuit<Fp> for UnsafeComparisonCircuit {
+            type Config = UnsafeComparisonConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let a = meta.advice_column();
+                let b = meta.advice_column();
+                let result = meta.advice_column();
+                let q = meta.selector();
+
+                // Create gate with unsafe less_than (no range checks!)
+                meta.create_gate("unsafe_less_than", |cells| {
+                    let a = cells.query_advice(a, Rotation::cur());
+                    let b = cells.query_advice(b, Rotation::cur());
+                    let result = cells.query_advice(result, Rotation::cur());
+                    let q = cells.query_selector(q);
+
+                    // This should trigger a linter warning!
+                    // Constraint: result must equal (a < b)
+                    vec![q * (result - a.less_than(b))]
+                });
+
+                UnsafeComparisonConfig { a, b, result, q }
+            }
+
+            fn without_witnesses(&self) -> Self {
+                Self {}
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                layouter.assign_region(
+                    || "test",
+                    |mut region| {
+                        config.q.enable(&mut region, 0)?;
+                        region.assign_advice(
+                            || "a",
+                            config.a,
+                            0,
+                            || Value::known(Fp::from(5)),
+                        )?;
+                        region.assign_advice(
+                            || "b",
+                            config.b,
+                            0,
+                            || Value::known(Fp::from(10)),
+                        )?;
+                        // 5 < 10 = 1
+                        region.assign_advice(
+                            || "result",
+                            config.result,
+                            0,
+                            || Value::known(Fp::ONE),
+                        )?;
+                        Ok(())
+                    },
+                )
+            }
+        }
+
+        let prover = MockProver::run(K, &UnsafeComparisonCircuit {}, vec![]).unwrap();
+
+        // Check for linter warnings
+        let warnings = prover.lint_comparisons();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].gate_name, "unsafe_less_than");
+        assert_eq!(warnings[0].operation, crate::plonk::lint::ComparisonOp::LessThan);
+
+        // Circuit should still verify (it's unsafe but not necessarily wrong with these specific values)
+        assert_eq!(prover.verify(), Ok(()));
+    }
+
+    #[test]
+    fn safe_comparison_no_warning() {
+        const K: u32 = 5;
+
+        #[derive(Clone)]
+        struct SafeComparisonConfig {
+            a: Column<Advice>,
+            b: Column<Advice>,
+            result: Column<Advice>,
+            q: Selector,
+            table: TableColumn,
+        }
+
+        struct SafeComparisonCircuit {}
+
+        impl Circuit<Fp> for SafeComparisonCircuit {
+            type Config = SafeComparisonConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let a = meta.advice_column();
+                let b = meta.advice_column();
+                let result = meta.advice_column();
+                let q = meta.selector();
+                let table = meta.lookup_table_column();
+
+                // Add range checks via lookup
+                meta.lookup(|cells| {
+                    let a = cells.query_advice(a, Rotation::cur());
+                    vec![(a, table)]
+                });
+
+                meta.lookup(|cells| {
+                    let b = cells.query_advice(b, Rotation::cur());
+                    vec![(b, table)]
+                });
+
+                // Now create comparison - should be safe!
+                meta.create_gate("safe_less_than", |cells| {
+                    let a = cells.query_advice(a, Rotation::cur());
+                    let b = cells.query_advice(b, Rotation::cur());
+                    let result = cells.query_advice(result, Rotation::cur());
+                    let q = cells.query_selector(q);
+
+                    // Constraint: result must equal (a < b)
+                    vec![q * (result - a.less_than(b))]
+                });
+
+                SafeComparisonConfig { a, b, result, q, table }
+            }
+
+            fn without_witnesses(&self) -> Self {
+                Self {}
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                // Load range table
+                layouter.assign_table(
+                    || "range table",
+                    |mut table| {
+                        for i in 0..16 {
+                            table.assign_cell(
+                                || format!("table[{}]", i),
+                                config.table,
+                                i,
+                                || Value::known(Fp::from(i as u64)),
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
+
+                layouter.assign_region(
+                    || "test",
+                    |mut region| {
+                        config.q.enable(&mut region, 0)?;
+                        region.assign_advice(
+                            || "a",
+                            config.a,
+                            0,
+                            || Value::known(Fp::from(5)),
+                        )?;
+                        region.assign_advice(
+                            || "b",
+                            config.b,
+                            0,
+                            || Value::known(Fp::from(10)),
+                        )?;
+                        // 5 < 10 = 1
+                        region.assign_advice(
+                            || "result",
+                            config.result,
+                            0,
+                            || Value::known(Fp::ONE),
+                        )?;
+                        Ok(())
+                    },
+                )
+            }
+        }
+
+        let prover = MockProver::run(K, &SafeComparisonCircuit {}, vec![]).unwrap();
+
+        // Should have NO linter warnings (both columns are range-checked)
+        let warnings = prover.lint_comparisons();
+        assert_eq!(warnings.len(), 0);
+
+        // Circuit should verify
+        assert_eq!(prover.verify(), Ok(()));
     }
 }

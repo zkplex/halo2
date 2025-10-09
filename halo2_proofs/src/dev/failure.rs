@@ -192,6 +192,18 @@ pub enum VerifyFailure {
         /// The location at which the permutation is not satisfied.
         location: FailureLocation,
     },
+    /// A potentially unsafe comparison was detected (development warning).
+    ///
+    /// This warning is emitted when `less_than()` is used on values that appear
+    /// to be larger than 64 bits, which may indicate missing range constraints.
+    ///
+    /// Field element comparisons are UNCHECKED without proper range constraints!
+    UnsafeComparison {
+        /// The location at which the unsafe comparison was detected.
+        location: FailureLocation,
+        /// Description of the issue
+        message: String,
+    },
 }
 
 impl fmt::Display for VerifyFailure {
@@ -251,6 +263,9 @@ impl fmt::Display for VerifyFailure {
                     "Equality constraint not satisfied by cell ({:?}, {})",
                     column, location
                 )
+            }
+            Self::UnsafeComparison { location, message } => {
+                write!(f, "Unsafe comparison detected {}: {}", location, message)
             }
         }
     }

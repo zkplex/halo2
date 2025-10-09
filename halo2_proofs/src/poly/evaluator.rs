@@ -1,6 +1,5 @@
 use ff::WithSmallOrderMulGroup;
 use group::ff::Field;
-use std::cmp::Ordering;
 use std::{
     cmp, fmt,
     hash::{Hash, Hasher},
@@ -13,6 +12,7 @@ use super::{
     Basis, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
 };
 use crate::multicore;
+use crate::plonk::field_comparison::{field_equal, field_less_than, field_not};
 
 /// Returns `(chunk_size, num_chunks)` suitable for processing the given polynomial length
 /// in the current parallelization environment.
@@ -205,65 +205,25 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
                     B::constant_term(ctx.poly_len, ctx.chunk_size, ctx.chunk_index, *scalar)
                 }
                 Ast::LessThan(a, b) => {
-                    fn compare_little_endian(a: &[u8], b: &[u8], len: usize) -> Ordering {
-                        for i in (0..len).rev() {
-                            match a[i].cmp(&b[i]) {
-                                Ordering::Equal => continue,
-                                non_eq => return non_eq,
-                            }
-                        }
-                        Ordering::Equal
-                    }
-
                     let mut lhs = recurse(a, ctx);
                     let rhs = recurse(b, ctx);
                     for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
-                        let lhs_repr = lhs.to_repr();
-                        let rhs_repr = rhs.to_repr();
-                        let lhs_bytes = lhs_repr.as_ref();
-                        let rhs_bytes = rhs_repr.as_ref();
-                        *lhs = match compare_little_endian(lhs_bytes, rhs_bytes, 32) {
-                            Ordering::Less => F::ONE,
-                            _ => F::ZERO,
-                        };
+                        *lhs = field_less_than(lhs, rhs);
                     }
                     lhs
                 }
                 Ast::Equal(a, b) => {
-                    fn compare_little_endian(a: &[u8], b: &[u8], len: usize) -> Ordering {
-                        for i in (0..len).rev() {
-                            match a[i].cmp(&b[i]) {
-                                Ordering::Equal => continue,
-                                non_eq => return non_eq,
-                            }
-                        }
-                        Ordering::Equal
-                    }
-
                     let mut lhs = recurse(a, ctx);
                     let rhs = recurse(b, ctx);
                     for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
-                        let lhs_repr = lhs.to_repr();
-                        let rhs_repr = rhs.to_repr();
-                        let lhs_bytes = lhs_repr.as_ref();
-                        let rhs_bytes = rhs_repr.as_ref();
-                        *lhs = match compare_little_endian(lhs_bytes, rhs_bytes, 32) {
-                            Ordering::Equal => F::ONE,
-                            _ => F::ZERO,
-                        };
+                        *lhs = field_equal(lhs, rhs);
                     }
                     lhs
                 }
                 Ast::Not(a) => {
                     let mut lhs = recurse(a, ctx);
                     for lhs in lhs.iter_mut() {
-                        *lhs = {
-                            if (*lhs).eq(&F::ZERO) {
-                                F::ONE
-                            } else {
-                                F::ZERO
-                            }
-                        };
+                        *lhs = field_not(lhs);
                     }
                     lhs
                 }

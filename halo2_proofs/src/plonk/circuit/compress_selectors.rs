@@ -329,6 +329,9 @@ mod tests {
                         &|a, b| a + b,
                         &|a, b| a * b,
                         &|a, f| a * f,
+                        &|_a, _b| panic!("BUG: LessThan operation found in selector expression - selectors should only contain basic arithmetic"),
+                        &|_a, _b| panic!("BUG: Equal operation found in selector expression - selectors should only contain basic arithmetic"),
+                        &|_a| panic!("BUG: Not operation found in selector expression - selectors should only contain basic arithmetic"),
                     );
 
                     if activation {

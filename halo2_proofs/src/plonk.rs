@@ -18,9 +18,13 @@ use crate::transcript::{ChallengeScalar, EncodedChallenge, Transcript};
 mod assigned;
 mod circuit;
 mod error;
+pub(crate) mod field_comparison;
+pub mod gadgets;
 mod keygen;
 mod lookup;
 pub(crate) mod permutation;
+pub mod range_check;
+pub mod range_check_decomposition;
 mod vanishing;
 
 mod prover;

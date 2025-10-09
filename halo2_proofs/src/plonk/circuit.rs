@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod compress_selectors;
+pub mod lint;
 
 /// A column type
 pub trait ColumnType:
@@ -787,7 +788,74 @@ impl<F: Field> Expression<F> {
         )
     }
 
-    /// Returns LessThan expression for this and target polynomials
+    /// Creates a less-than comparison expression between field elements.
+    ///
+    /// Compares field elements as unsigned integers using their canonical
+    /// little-endian byte representation. Returns F::ONE if self < rhs,
+    /// otherwise F::ZERO.
+    ///
+    /// # ⚠️ CRYPTOGRAPHIC SAFETY WARNING
+    ///
+    /// This operation is **UNCHECKED** and cryptographically unsafe without proper
+    /// range constraints! You MUST ensure both values are constrained to a known
+    /// range before comparison.
+    ///
+    /// ## Why Range Constraints Are Required
+    ///
+    /// Field elements don't have natural ordering - they form a cyclic group mod p.
+    /// For example, in a field with modulus p=17:
+    /// - `F::from(16)` represents -1 (mod 17)
+    /// - Comparing 16 > 1 as unsigned integers is mathematically incorrect
+    ///
+    /// ## Safe Usage Pattern
+    ///
+    /// ```ignore
+    /// // 1. First, prove both values are in range [0, 2^N)
+    /// //    using lookup tables or range check gadgets
+    /// meta.lookup(|meta| {
+    ///     let a = meta.query_advice(a_col, Rotation::cur());
+    ///     vec![(a, range_table)]  // Constrains a ∈ [0, 2^N)
+    /// });
+    ///
+    /// // 2. ONLY THEN compare them
+    /// meta.create_gate("safe_comparison", |meta| {
+    ///     let a = meta.query_advice(a_col, Rotation::cur());
+    ///     let b = meta.query_advice(b_col, Rotation::cur());
+    ///     vec![a.less_than(b)]
+    /// });
+    /// ```
+    ///
+    /// ## When This Is Safe
+    ///
+    /// - Both values are proven to be in the same range [0, 2^N) where N < log₂(p)
+    /// - You're comparing small values (e.g., millions/billions in a ~2^255 field)
+    /// - You've added explicit range check constraints
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// use halo2_proofs::poly::Rotation;
+    /// use halo2_proofs::pasta::Fp;
+    /// use halo2_proofs::plonk::ConstraintSystem;
+    ///
+    /// let mut meta = ConstraintSystem::<Fp>::default();
+    /// let a = meta.advice_column();
+    /// let b = meta.advice_column();
+    ///
+    /// // Create a gate that checks a < b
+    /// meta.create_gate("range_check", |meta| {
+    ///     let a = meta.query_advice(a, Rotation::cur());
+    ///     let b = meta.query_advice(b, Rotation::cur());
+    ///
+    ///     // Constraint: a must be less than b
+    ///     // less_than returns 1 if a < b, otherwise 0
+    ///     vec![a.less_than(b) - Expression::Constant(Fp::ONE)]
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the expression contains a simple selector.
     pub fn less_than(self, rhs: Expression<F>) -> Expression<F> {
         if self.contains_simple_selector() || rhs.contains_simple_selector() {
             panic!("attempted to use a simple selector in an LessThan logic");
@@ -795,7 +863,42 @@ impl<F: Field> Expression<F> {
         Expression::LessThan(Box::new(self), Box::new(rhs))
     }
 
-    /// Returns Equals expression for this and target polynomials
+    /// Creates an equality check expression for field elements.
+    ///
+    /// Returns F::ONE if self == rhs, otherwise F::ZERO.
+    ///
+    /// # Note on Safety
+    ///
+    /// Unlike `less_than`, equality checks don't require range constraints because
+    /// equality is well-defined in field arithmetic. However, be aware that this
+    /// checks field element equality, not semantic value equality.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// use halo2_proofs::poly::Rotation;
+    /// use halo2_proofs::pasta::Fp;
+    /// use halo2_proofs::plonk::ConstraintSystem;
+    ///
+    /// let mut meta = ConstraintSystem::<Fp>::default();
+    /// let a = meta.advice_column();
+    /// let b = meta.advice_column();
+    /// let result = meta.advice_column();
+    ///
+    /// // Check that result contains 1 if a == b, otherwise 0
+    /// meta.create_gate("equality_check", |meta| {
+    ///     let a = meta.query_advice(a, Rotation::cur());
+    ///     let b = meta.query_advice(b, Rotation::cur());
+    ///     let result = meta.query_advice(result, Rotation::cur());
+    ///
+    ///     // Constraint: result must equal (a == b)
+    ///     vec![result - a.equal(b)]
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the expression contains a simple selector.
     pub fn equal(self, rhs: Expression<F>) -> Expression<F> {
         if self.contains_simple_selector() || rhs.contains_simple_selector() {
             panic!("attempted to use a simple selector in an Equals logic");
@@ -803,7 +906,35 @@ impl<F: Field> Expression<F> {
         Expression::Equal(Box::new(self), Box::new(rhs))
     }
 
-    /// Returns Not expression for polynomial
+    /// Creates a logical NOT expression.
+    ///
+    /// Treats the field element as a boolean: F::ZERO = false, any other value = true.
+    /// Returns F::ONE if self == F::ZERO, otherwise F::ZERO.
+    ///
+    /// # Examples
+    ///
+    /// ```ignore
+    /// use halo2_proofs::poly::Rotation;
+    /// use halo2_proofs::pasta::Fp;
+    /// use halo2_proofs::plonk::ConstraintSystem;
+    ///
+    /// let mut meta = ConstraintSystem::<Fp>::default();
+    /// let flag = meta.advice_column();
+    /// let result = meta.advice_column();
+    ///
+    /// // Check that result = NOT(flag)
+    /// meta.create_gate("not_gate", |meta| {
+    ///     let flag = meta.query_advice(flag, Rotation::cur());
+    ///     let result = meta.query_advice(result, Rotation::cur());
+    ///
+    ///     // Constraint: result must be NOT(flag)
+    ///     vec![result - flag.not()]
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if the expression contains a simple selector.
     pub fn not(self) -> Expression<F> {
         if self.contains_simple_selector() {
             panic!("attempted to use a simple selector in an Not logic");
@@ -1105,6 +1236,10 @@ pub struct ConstraintSystem<F: Field> {
     pub(crate) constants: Vec<Column<Fixed>>,
 
     pub(crate) minimum_degree: Option<usize>,
+
+    // Metadata about lookup table columns, mapping table column to range size in bits.
+    // This is used by the linter to detect incompatible range sizes.
+    pub(crate) table_metadata: std::collections::HashMap<TableColumn, usize>,
 }
 
 /// Represents the minimal parameters that determine a `ConstraintSystem`.
@@ -1152,6 +1287,7 @@ impl<F: Field> Default for ConstraintSystem<F> {
             lookups: Vec::new(),
             constants: vec![],
             minimum_degree: None,
+            table_metadata: std::collections::HashMap::new(),
         }
     }
 }
@@ -1510,6 +1646,24 @@ impl<F: Field> ConstraintSystem<F> {
         TableColumn {
             inner: self.fixed_column(),
         }
+    }
+
+    /// Annotate a lookup table column with its range size in bits.
+    ///
+    /// This metadata is used by the linter to detect incompatible range sizes
+    /// when comparing values from different lookup tables.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let table_8bit = meta.lookup_table_column();
+    /// meta.annotate_lookup_table_size(table_8bit, 8);
+    ///
+    /// let table_32bit = meta.lookup_table_column();
+    /// meta.annotate_lookup_table_size(table_32bit, 32);
+    /// ```
+    pub fn annotate_lookup_table_size(&mut self, table: TableColumn, num_bits: usize) {
+        self.table_metadata.insert(table, num_bits);
     }
 
     /// Allocate a new fixed column

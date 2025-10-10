@@ -3,12 +3,16 @@
 ## Table of Contents
 
 1. [Problem and Solution](#problem-and-solution)
+   - [Problem: Field Elements Have No Ordering](#problem-field-elements-have-no-ordering)
+   - [Solution: Range Proofs](#solution-range-proofs)
+   - [🛡️ Three Levels of Protection](#️-three-levels-of-protection)
 2. [General Architecture](#general-architecture)
 3. [How Lookup Approach Works](#how-lookup-approach-works)
 4. [How Bit Decomposition Works](#how-bit-decomposition-works)
 5. [Automatic Selection](#automatic-selection)
 6. [Range Check Manager](#range-check-manager)
-7. [Static Linter](#static-linter)
+7. [Type-Safe Range Conversions](#type-safe-range-conversions)
+8. [Static Linter](#static-linter)
 8. [Key Decisions](#key-decisions)
 9. [Code Navigation](#code-navigation)
 10. [Pros and Cons](#pros-and-cons)
@@ -69,6 +73,70 @@ Step 3: Now balance >= withdrawal is cryptographically secure! ✓
 - If 0 ≤ balance < 2^32 and 0 ≤ withdrawal < 2^32
 - And 2^32 < p (field modulus)
 - Then comparison as unsigned integers is correct!
+
+### 🛡️ Three Levels of Protection
+
+Halo2 provides **multiple complementary layers** to prevent unsafe comparisons:
+
+```
+  ┌─────────────────────────────────────────────────────────────────┐
+  │ LEVEL 1: Type System (compile-time)                            │
+  │ ✅ RangeChecked<F, BITS> wrapper                                │
+  │    • Гарантирует range check на witness generation             │
+  │    • Невозможно создать без constraint                         │
+  │    • Предотвращает смешивание разных bit размеров              │
+  │    FILE: src/plonk/gadgets/range_checked.rs                    │
+  └──────────────────────────────┬──────────────────────────────────┘
+                                 │
+                                 ↓
+  ┌─────────────────────────────────────────────────────────────────┐
+  │ LEVEL 2: Static Linter (compile-time & runtime)                │
+  │ ✅ assert_no_unsafe_comparisons()                               │
+  │    • Проверяет Expression API gates                            │
+  │    • Паникует если нет range checks                            │
+  │    • Два уровня строгости (Error+Warning / All)                │
+  │    • Работает в тестах и debug builds                          │
+  │    FILES: src/plonk/circuit/lint.rs, src/plonk/prover.rs:73    │
+  └──────────────────────────────┬──────────────────────────────────┘
+                                 │
+                                 ↓
+  ┌─────────────────────────────────────────────────────────────────┐
+  │ LEVEL 3: Documentation (developer education)                   │
+  │ ✅ Четкие предупреждения в unchecked_* функциях                 │
+  │ ✅ Examples в lint.rs и документации                            │
+  │ ✅ RANGE_CHECK_OVERVIEW.md + SECURITY_CHECKS.md                 │
+  └─────────────────────────────────────────────────────────────────┘
+```
+
+**Usage examples:**
+
+```rust
+// LEVEL 1: Type-level protection for witness generation
+let checked: RangeChecked<F, 16> =
+    range_config.assign_checked(&mut layouter, || "value", value)?;
+let is_less = checked.is_less_than_witness(&other_checked);
+
+// LEVEL 2: Static linter for gates
+#[test]
+fn test_circuit_safety() {
+    let mut cs = ConstraintSystem::<Fp>::default();
+    MyCircuit::configure(&mut cs);
+    cs.assert_no_unsafe_comparisons();  // Паникует при проблемах
+}
+
+// LEVEL 2: Runtime check in MockProver
+#[test]
+fn test_with_mockprover() {
+    let prover = MockProver::run(K, &circuit, instance)?;
+    prover.assert_satisfied_and_safe();  // Проверяет ОБЕ вещи
+}
+
+// LEVEL 2: Automatic check in production prover (debug builds)
+create_proof(&params, &pk, &circuits, &instances, rng, &mut transcript)?;
+// ↑ Паникует в debug builds если есть unsafe comparisons
+```
+
+For detailed information on all three levels, see **SECURITY_CHECKS.md**.
 
 ---
 
@@ -207,8 +275,17 @@ pub fn configure<F: PrimeField>(
 **Step 2: Loading Table** (`load()`)
 
 ```rust
-// File: range_check_lookup.rs, lines ~183-210
+// File: range_check_lookup.rs, lines ~186-224
 pub fn load<F: PrimeField>(&self, layouter: &mut impl Layouter<F>) -> Result<(), Error> {
+    // SECURITY FIX (MEDIUM-3): Prevent double-loading
+    // Loading the same table twice would duplicate rows, causing unpredictable
+    // verification behavior. This check runs in ALL builds.
+    assert!(
+        !self.loaded.get(),
+        "SECURITY ERROR: load() was already called! \
+         Lookup tables can only be loaded once."
+    );
+
     let range_size = 1usize << self.num_bits;  // 2^N
 
     layouter.assign_table(
@@ -806,6 +883,372 @@ impl Circuit<Fp> for BankCircuit {
 
 ---
 
+## Type-Safe Range Conversions
+
+### Problem: Different Bit Sizes in Operations
+
+Sometimes you need to combine values with different bit sizes:
+
+```rust
+let small: RangeChecked<F, 8> = config_8bit.assign_checked(...)?;   // [0, 256)
+let large: RangeChecked<F, 16> = config_16bit.assign_checked(...)?; // [0, 65536)
+
+// ❌ Compile error - incompatible types!
+// let result = small.is_less_than_witness(&large);
+```
+
+**Solution:** Type-safe conversions with `widen()` and `narrow()`.
+
+---
+
+### Widening: Free Range Expansion
+
+**Use case:** Make a smaller range compatible with a larger one.
+
+**Key property:** No additional constraints needed - mathematically safe!
+
+```
+If value ∈ [0, 2^8), then value ∈ [0, 2^16) automatically ✓
+```
+
+**Example:**
+
+```rust
+use halo2_proofs::plonk::gadgets::range_checked::RangeChecked;
+
+// Have 8-bit value
+let val_8bit: RangeChecked<F, 8> =
+    lookup_config.assign_checked(&mut layouter, || "byte", value)?;
+
+// Need to compare with 16-bit value
+let val_16bit_original: RangeChecked<F, 16> =
+    lookup_config_16.assign_checked(&mut layouter, || "word", other_value)?;
+
+// Widen 8-bit to 16-bit (FREE - no constraints!)
+let val_8bit_widened: RangeChecked<F, 16> = val_8bit.widen();
+
+// Now comparison works
+let is_less = val_8bit_widened.is_less_than_witness(&val_16bit_original);
+```
+
+**Performance:**
+- Constraints: **0** (zero additional constraints)
+- Rows: **0** (reuses existing cell)
+- Cost: **Free** - just a type conversion
+
+**Step-by-step visualization:**
+
+```
+Step 1: Original values
+  val_8bit:     AssignedCell(100) with type RangeChecked<F, 8>
+                ↓ Already proven: 100 ∈ [0, 256)
+
+Step 2: Widening
+  val_8bit_widened: AssignedCell(100) with type RangeChecked<F, 16>
+                     ↑ Same cell, different type parameter
+                     ↑ Logic: if 100 ∈ [0, 256), then 100 ∈ [0, 65536) ✓
+                     ↑ No new constraint needed!
+
+Step 3: Comparison
+  val_8bit_widened.is_less_than_witness(&val_16bit_original)
+  ✅ Type-compatible: both RangeChecked<F, 16>
+```
+
+---
+
+### Narrowing: Range Reduction with Re-checking
+
+**Use case:** Optimize after computation when you know result fits in smaller range.
+
+**Key property:** Requires new constraint - must prove value actually fits!
+
+```
+Value claimed to be ∈ [0, 2^32) → Need to prove it's actually ∈ [0, 2^8)
+```
+
+**Example:**
+
+```rust
+use halo2_proofs::plonk::gadgets::{
+    range_check_bits::RangeCheckBitsConfig,
+    range_check_lookup::RangeCheckLookupConfig,
+};
+
+// Configure both range checks
+let config_32bit = RangeCheckBitsConfig::configure(meta, col_32, 32);
+let config_8bit = RangeCheckLookupConfig::configure(meta, col_8, 8);
+
+// In synthesize():
+config_32bit.load(&mut layouter)?;
+config_8bit.load(&mut layouter)?;
+
+// Result from computation is 32-bit
+let result: RangeChecked<F, 32> =
+    config_32bit.assign_checked(&mut layouter, || "computed", computed_value)?;
+
+// But you know result is always < 256
+// Narrow to 8-bit for more efficient subsequent operations
+let result_8bit: RangeChecked<F, 8> =
+    result.narrow(&config_8bit, &mut layouter)?;
+
+// Now result_8bit uses faster 8-bit lookup (1 constraint vs 33!)
+```
+
+**Performance:**
+- Constraints: **Same as target range check** (1 for lookup ≤16 bits, TO_BITS+1 for bits)
+- Rows: **1** additional assignment in target column
+- Cost: Equivalent to one range check of target size
+
+**Why narrowing is safe:**
+
+```
+Step 1: Have 32-bit value
+  result: AssignedCell(100) with type RangeChecked<F, 32>
+          ↓ Proven: 100 ∈ [0, 2^32)
+          ↓ But is 100 ∈ [0, 2^8)? Unknown!
+
+Step 2: Narrowing with re-check
+  result.narrow(&config_8bit, &mut layouter)?
+          ↓ Assigns value to config_8bit's column
+          ↓ Adds lookup constraint: value ∈ {0..255}?
+          ↓ Verifier checks: 100 ∈ [0, 256)? ✓ YES
+
+Step 3: Result
+  result_8bit: AssignedCell(100) with type RangeChecked<F, 8>
+               ↑ New cell in 8-bit column
+               ↑ Proven: 100 ∈ [0, 256) ✓
+               ↑ Type-safe guarantee maintained!
+
+If value was 300:
+  narrow() would assign 300 to 8-bit column
+          ↓ Lookup constraint checks: 300 ∈ {0..255}?
+          ↓ ❌ NO! Not in table
+          ↓ Proof verification FAILS ✓ (as expected)
+```
+
+---
+
+### Mixed Type Conversions
+
+**Narrowing works across different gadget types:**
+
+```rust
+// Start with bit decomposition (64-bit)
+let config_64bit = RangeCheckBitsConfig::configure(meta, col_64, 64);
+let config_8bit = RangeCheckLookupConfig::configure(meta, col_8, 8);
+
+// Have large value
+let val_64bit: RangeChecked<F, 64> =
+    config_64bit.assign_checked(&mut layouter, || "big", value)?;
+
+// Narrow to lookup-based 8-bit
+let val_8bit: RangeChecked<F, 8> =
+    val_64bit.narrow(&config_8bit, &mut layouter)?;
+
+// Works! Bits → Lookup conversion ✓
+```
+
+**This is possible because:**
+1. Both configs implement `RangeCheckAssignable` trait
+2. `narrow()` accepts any config implementing this trait
+3. Type safety maintained across gadget types
+
+---
+
+### Practical Use Case: Optimization After Computation
+
+**Scenario:** Computing a value that's theoretically 32-bit but practically always < 256.
+
+```rust
+// Circuit that computes balance after transaction
+struct TransactionCircuit {
+    initial_balance: u64,  // Up to billions (32-bit)
+    withdrawal: u64,       // Small amounts (< 256)
+}
+
+impl Circuit<Fp> for TransactionCircuit {
+    type Config = /* ... */;
+
+    fn synthesize(...) -> Result<(), Error> {
+        // Initial balance needs 32-bit
+        let balance: RangeChecked<F, 32> =
+            config_32bit.assign_checked(&mut layouter, || "balance",
+                Value::known(Fp::from(self.initial_balance)))?;
+
+        // Withdrawal is small (< 256)
+        let withdrawal: RangeChecked<F, 8> =
+            config_8bit.assign_checked(&mut layouter, || "withdrawal",
+                Value::known(Fp::from(self.withdrawal)))?;
+
+        // To subtract, need same types
+        // Widen withdrawal to match balance (FREE!)
+        let withdrawal_32bit: RangeChecked<F, 32> = withdrawal.widen();
+
+        // Now can do arithmetic (conceptually)
+        // let new_balance = balance - withdrawal_32bit;
+
+        // If we know new_balance < 256 (e.g., testing with small values)
+        // Can narrow for more efficient subsequent checks:
+        // let new_balance_8bit = new_balance.narrow(&config_8bit, &mut layouter)?;
+        // ↑ Only 1 constraint instead of 33!
+
+        Ok(())
+    }
+}
+```
+
+**Optimization benefit:**
+
+| Operation | Without narrow | With narrow | Savings |
+|-----------|---------------|-------------|---------|
+| Range check | 33 constraints (32-bit) | 1 constraint (8-bit) | 32 constraints saved! |
+
+---
+
+### API Reference
+
+**Widening:**
+
+```rust
+impl<F: PrimeField, const BITS: usize> RangeChecked<F, BITS> {
+    pub fn widen<const TO_BITS: usize>(self) -> RangeChecked<F, TO_BITS>
+    where TO_BITS >= BITS  // Enforced by runtime assert
+}
+```
+
+**Narrowing:**
+
+```rust
+impl<F: PrimeField, const BITS: usize> RangeChecked<F, BITS> {
+    pub fn narrow<const TO_BITS: usize>(
+        self,
+        config: &impl RangeCheckAssignable<F>,
+        layouter: &mut impl Layouter<F>,
+    ) -> Result<RangeChecked<F, TO_BITS>, Error>
+    where TO_BITS < BITS  // Enforced by runtime assert
+}
+```
+
+**Unified Trait:**
+
+```rust
+pub trait RangeCheckAssignable<F: PrimeField> {
+    fn assign_checked<const BITS: usize>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        annotation: impl Fn() -> String + Copy,
+        value: Value<F>,
+    ) -> Result<RangeChecked<F, BITS>, Error>;
+}
+
+// Implemented by:
+// - RangeCheckLookupConfig
+// - RangeCheckBitsConfig
+```
+
+---
+
+### Decision Tree: When to Use What?
+
+```
+Need to combine different bit sizes?
+  │
+  ├─→ Making SMALLER compatible with LARGER?
+  │   └─→ Use widen() - FREE, no constraints
+  │
+  └─→ Making LARGER compatible with SMALLER?
+      │
+      ├─→ Value ALWAYS fits in smaller range?
+      │   └─→ Use narrow() - adds 1 constraint (or N+1 for bits)
+      │
+      └─→ Value MIGHT NOT fit?
+          └─→ ❌ Don't narrow - verification will FAIL!
+              Instead: keep larger range or add conditional logic
+```
+
+---
+
+### Common Patterns
+
+**Pattern 1: Comparison with mixed sizes**
+
+```rust
+let small: RangeChecked<F, 8> = /* ... */;
+let large: RangeChecked<F, 16> = /* ... */;
+
+// Widen small to match large
+let small_16bit = small.widen();
+let result = small_16bit.is_less_than_witness(&large);
+```
+
+**Pattern 2: Optimize after verified computation**
+
+```rust
+let computed: RangeChecked<F, 32> = /* some computation */;
+
+// If computation guarantees result < 256
+let optimized: RangeChecked<F, 8> =
+    computed.narrow(&config_8bit, &mut layouter)?;
+// Use optimized value in further operations (saves constraints)
+```
+
+**Pattern 3: Cross-gadget conversion**
+
+```rust
+// Have value from bit decomposition
+let val_bits: RangeChecked<F, 64> = bits_config.assign_checked(...)?;
+
+// Need to use in lookup-based operation
+let val_lookup: RangeChecked<F, 16> =
+    val_bits.narrow(&lookup_config, &mut layouter)?;
+```
+
+---
+
+### Error Handling
+
+**Widening never fails** (runtime panic only on misuse):
+
+```rust
+let val_16bit: RangeChecked<F, 16> = /* ... */;
+
+// ✅ OK
+let val_32bit = val_16bit.widen::<32>();
+
+// ❌ PANIC: "Cannot widen from 16-bit to 8-bit"
+// let val_8bit = val_16bit.widen::<8>();
+```
+
+**Narrowing can fail** (constraint violation):
+
+```rust
+let val_32bit: RangeChecked<F, 32> = /* ... */;
+
+// If value is 100:
+let val_8bit = val_32bit.narrow(&config_8bit, &mut layouter)?;  // ✅ OK
+
+// If value is 1000:
+let val_8bit = val_32bit.narrow(&config_8bit, &mut layouter)?;  // ❌ Proof fails
+```
+
+---
+
+### Implementation Details
+
+**File locations:**
+
+- **Trait definition**: `src/plonk/gadgets/range_checked.rs:66-80`
+- **`widen()` method**: `src/plonk/gadgets/range_checked.rs:242-313`
+- **`narrow()` method**: `src/plonk/gadgets/range_checked.rs:315-431`
+- **Lookup impl**: `src/plonk/gadgets/range_check_lookup.rs:352-362`
+- **Bits impl**: `src/plonk/gadgets/range_check_bits.rs:571-581`
+
+**Key insight:** Both conversions maintain type-level guarantees:
+- `widen()`: Mathematical inclusion property (no verification needed)
+- `narrow()`: Explicit verification via new constraint
+
+---
+
 ## Static Linter
 
 ### Problem: Easy to forget range check
@@ -1027,7 +1470,23 @@ pub struct RangeCheckLookupConfig {
 
 **Problem:** Config must be `Clone`, but need to track mutable state.
 **Solution:** `Rc<Cell<bool>>` - all clones share one loaded flag.
-**Why:** Prevents `assign()` before `load()` (common mistake).
+
+**Why this is important:**
+1. **Prevents `assign()` before `load()`** - common mistake where developers forget to load the table
+2. **Prevents double `load()`** - calling `load()` twice would duplicate table rows, breaking verification
+3. **Works across clones** - all copies of config share the same flag, so protection works even if config is cloned
+
+**Security checks implemented:**
+```rust
+// In load():
+assert!(!self.loaded.get(), "load() was already called!");  // Prevents double-load
+self.loaded.set(true);  // Mark as loaded
+
+// In assign():
+assert!(self.loaded.get(), "load() must be called before assign()!");  // Prevents use before load
+```
+
+Both checks run in **ALL builds** (not just debug) to prevent silent failures in production.
 
 ---
 
@@ -1400,7 +1859,7 @@ fn test_circuit_safety() {
 
 - ✅ **100% security audit completed** (12/12 issues resolved)
 - ✅ **51 tests passing** (37 gadgets + 14 linter)
-- ✅ **Complete documentation** (RANGE_LOGIC.md, QUICKSTART, UPDATES)
+- ✅ **Complete documentation** (RANGE_CHECK_OVERVIEW.md, QUICKSTART.md, CHANGELOG.md)
 - ✅ **Production ready** (v0.3.1)
 
 ---
@@ -1419,10 +1878,10 @@ src/plonk/circuit/
 └── lint.rs                   # Level 4: Static analysis
 
 Documentation:
-├── RANGE_LOGIC.md            # Full guide
-├── RANGE_LOGIC_QUICKSTART.md # Quick start for users
-├── RANGE_PROOF_UPDATES.md    # Change history
-└── RANGE_CHECK_OVERVIEW.md   # This file (for developers)
+├── README.md                 # Main project README
+├── QUICKSTART.md             # Quick start guide for users
+├── CHANGELOG.md              # Version history and updates
+└── RANGE_CHECK_OVERVIEW.md   # Complete guide (this file)
 ```
 
 ---

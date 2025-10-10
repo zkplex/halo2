@@ -3,6 +3,42 @@
 //! This module provides compile-time (during circuit configuration) detection
 //! of potentially unsafe field element comparisons that lack proper range constraints.
 //!
+//! # Quick Start - Enforcing Safety
+//!
+//! **RECOMMENDED**: Add this test to your circuit to enforce compile-time safety:
+//!
+//! ```ignore
+//! #[test]
+//! fn test_circuit_safety() {
+//!     let mut cs = ConstraintSystem::<Fp>::default();
+//!     let _config = MyCircuit::configure(&mut cs);
+//!
+//!     // Will panic at compile time if unsafe comparisons detected!
+//!     cs.assert_no_unsafe_comparisons();
+//! }
+//! ```
+//!
+//! This catches the dangerous pattern:
+//!
+//! ```ignore
+//! // ❌ DANGEROUS - will be caught by linter!
+//! meta.create_gate("unsafe", |meta| {
+//!     let balance = meta.query_advice(balance_col, Rotation::cur());
+//!     let withdrawal = meta.query_advice(withdrawal_col, Rotation::cur());
+//!     vec![balance.less_than(withdrawal)]  // No range checks!
+//! });
+//! ```
+//!
+//! # Two Levels of Strictness
+//!
+//! 1. **`assert_no_unsafe_comparisons()`** (recommended):
+//!    - Panics on Error and Warning severity issues
+//!    - Allows Info-level issues (e.g., 1-bit differences which may be intentional)
+//!
+//! 2. **`assert_no_comparison_issues()`** (strictest):
+//!    - Panics on ANY detected issue, including Info-level
+//!    - Use when you want absolute certainty
+//!
 //! # ⚠️ Linter Limitations
 //!
 //! **IMPORTANT** (SERIOUS-3): The linter operates at the constraint system level
@@ -15,12 +51,13 @@
 //!
 //! ## What the Linter CANNOT Detect:
 //! - ❌ **Missing `load()` calls** - Linter cannot verify that lookup tables were
-//!   loaded in `synthesize()`. If you forget `config.load(&mut layouter)?`, the
-//!   linter will NOT warn you! (But the runtime check in debug mode will panic)
+//!   loaded in `synthesize()`. **HOWEVER**: The range check gadgets now include
+//!   runtime checks (`assert!`) that panic in BOTH debug AND release modes if
+//!   `load()` is not called before `assign()`. This prevents silent failures.
 //! - ❌ Runtime witness assignment errors
 //! - ❌ Incorrect table values
 //!
-//! ## To Avoid Missing `load()` Calls:
+//! ## Protection Against Missing `load()` Calls:
 //! 1. Always call `load()` immediately after entering `synthesize()`:
 //!    ```ignore
 //!    fn synthesize(&self, config: Self::Config, mut layouter: impl Layouter<F>) -> Result<(), Error> {
@@ -31,8 +68,10 @@
 //!        config.assign(&mut layouter, || "val", value)?;
 //!    }
 //!    ```
-//! 2. In debug builds, `assign()` will panic if `load()` wasn't called (CRITICAL-4 fix)
-//! 3. Run your circuit with debug assertions enabled during development
+//! 2. **SECURITY FIX (CRITICAL-4)**: `assign()` now uses `assert!` (not `debug_assert!`)
+//!    to check that `load()` was called. This check runs in BOTH debug and release
+//!    builds, preventing silent constraint failures in production.
+//! 3. The check provides a clear error message if you forget to call `load()`.
 //!
 //! **SECURITY FIX (SERIOUS-3)**: Documentation enhanced to clarify linter limitations.
 
@@ -223,6 +262,110 @@ impl<F: Field> ConstraintSystem<F> {
         }
 
         warnings
+    }
+
+    /// Assert that the circuit has no unsafe comparison operations.
+    ///
+    /// This is a **strict version** of `lint_comparisons()` that panics if any
+    /// potentially unsafe comparisons are detected. Use this in tests to enforce
+    /// compile-time safety.
+    ///
+    /// # Panic Behavior
+    ///
+    /// By default, this panics on Error and Warning severity issues, but allows
+    /// Info-level issues (e.g., 1-bit differences which may be intentional).
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// #[test]
+    /// fn test_circuit_safety() {
+    ///     let mut cs = ConstraintSystem::<Fp>::default();
+    ///     let _config = MyCircuit::configure(&mut cs);
+    ///
+    ///     // Will panic if there are unsafe comparisons!
+    ///     cs.assert_no_unsafe_comparisons();
+    /// }
+    /// ```
+    ///
+    /// # Filtering by Severity
+    ///
+    /// To enforce even stricter checks (including Info), use:
+    ///
+    /// ```ignore
+    /// cs.assert_no_comparison_issues(); // Panics on ANY issue
+    /// ```
+    pub fn assert_no_unsafe_comparisons(&self) {
+        let warnings = self.lint_comparisons();
+
+        // Filter to only Error and Warning severity
+        let unsafe_warnings: Vec<_> = warnings.iter()
+            .filter(|w| {
+                match &w.issue {
+                    LintIssue::MissingRangeChecks(_) => true, // Always critical
+                    LintIssue::IncompatibleRangeSizes { severity, .. } => {
+                        matches!(severity, WarningSeverity::Error | WarningSeverity::Warning)
+                    }
+                }
+            })
+            .collect();
+
+        if !unsafe_warnings.is_empty() {
+            let mut msg = format!(
+                "\n\n❌ UNSAFE COMPARISONS DETECTED: Found {} potentially unsafe comparison(s)\n",
+                unsafe_warnings.len()
+            );
+            msg.push_str("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n");
+
+            for (i, warning) in unsafe_warnings.iter().enumerate() {
+                msg.push_str(&format!("{}. {}\n", i + 1, warning));
+                msg.push_str("   └─ RECOMMENDATION: Add range check constraints for these columns\n");
+                msg.push_str("      using RangeCheckConfig or RangeCheckManager.\n\n");
+            }
+
+            msg.push_str("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
+            msg.push_str("⚠️  SECURITY WARNING: Field element comparisons WITHOUT range checks are unsafe!\n");
+            msg.push_str("   See RANGE_CHECK_OVERVIEW.md for details.\n\n");
+
+            panic!("{}", msg);
+        }
+    }
+
+    /// Assert that the circuit has NO comparison issues whatsoever.
+    ///
+    /// This is the **strictest version** that panics on ANY detected issue,
+    /// including Info-level warnings. Use when you want absolute certainty.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// #[test]
+    /// fn test_circuit_strict_safety() {
+    ///     let mut cs = ConstraintSystem::<Fp>::default();
+    ///     let _config = MyCircuit::configure(&mut cs);
+    ///
+    ///     // Will panic on ANY issue, even Info-level!
+    ///     cs.assert_no_comparison_issues();
+    /// }
+    /// ```
+    pub fn assert_no_comparison_issues(&self) {
+        let warnings = self.lint_comparisons();
+
+        if !warnings.is_empty() {
+            let mut msg = format!(
+                "\n\n❌ COMPARISON ISSUES DETECTED: Found {} issue(s) (including Info-level)\n",
+                warnings.len()
+            );
+            msg.push_str("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n");
+
+            for (i, warning) in warnings.iter().enumerate() {
+                msg.push_str(&format!("{}. {}\n\n", i + 1, warning));
+            }
+
+            msg.push_str("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
+
+            panic!("{}", msg);
+        }
     }
 
     /// Collect range size information for each column.
@@ -1099,5 +1242,178 @@ mod tests {
             }
             _ => panic!("Expected IncompatibleRangeSizes issue"),
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "UNSAFE COMPARISONS DETECTED")]
+    fn test_assert_panics_on_unsafe_comparisons() {
+        // Test that assert_no_unsafe_comparisons() panics when issues are detected
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // Create a gate with unsafe comparison (no range checks)
+        cs.create_gate("unsafe", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![a.less_than(b)]
+        });
+
+        // Should panic!
+        cs.assert_no_unsafe_comparisons();
+    }
+
+    #[test]
+    fn test_assert_allows_safe_comparisons() {
+        // Test that assert_no_unsafe_comparisons() does NOT panic when safe
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        let table = cs.lookup_table_column();
+
+        // Add range checks via lookup
+        cs.lookup(|meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![(a, table)]
+        });
+
+        cs.lookup(|meta| {
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![(b, table)]
+        });
+
+        // Create safe comparison
+        cs.create_gate("safe", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![a.less_than(b)]
+        });
+
+        // Should NOT panic!
+        cs.assert_no_unsafe_comparisons();
+    }
+
+    #[test]
+    fn test_assert_allows_info_level_warnings() {
+        // Test that assert_no_unsafe_comparisons() allows Info-level warnings
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 9 bits = 1 bit difference (Info severity)
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_9bit = RangeCheckLookupConfig::configure(&mut cs, b, 9);
+
+        cs.create_gate("info_level", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![a.less_than(b)]
+        });
+
+        // Should NOT panic (Info is allowed)
+        cs.assert_no_unsafe_comparisons();
+    }
+
+    #[test]
+    #[should_panic(expected = "UNSAFE COMPARISONS DETECTED")]
+    fn test_assert_panics_on_warning_level() {
+        // Test that assert_no_unsafe_comparisons() panics on Warning severity
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 12 bits = 4 bit difference (Warning severity)
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_12bit = RangeCheckLookupConfig::configure(&mut cs, b, 12);
+
+        cs.create_gate("warning_level", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![a.less_than(b)]
+        });
+
+        // Should panic (Warning is not allowed)
+        cs.assert_no_unsafe_comparisons();
+    }
+
+    #[test]
+    #[should_panic(expected = "UNSAFE COMPARISONS DETECTED")]
+    fn test_assert_panics_on_error_level() {
+        // Test that assert_no_unsafe_comparisons() panics on Error severity
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 16 bits = 8 bit difference (Error severity)
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_16bit = RangeCheckLookupConfig::configure(&mut cs, b, 16);
+
+        cs.create_gate("error_level", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![a.less_than(b)]
+        });
+
+        // Should panic (Error is not allowed)
+        cs.assert_no_unsafe_comparisons();
+    }
+
+    #[test]
+    #[should_panic(expected = "COMPARISON ISSUES DETECTED")]
+    fn test_assert_strict_panics_on_info_level() {
+        // Test that assert_no_comparison_issues() panics even on Info severity
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 9 bits = 1 bit difference (Info severity)
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_9bit = RangeCheckLookupConfig::configure(&mut cs, b, 9);
+
+        cs.create_gate("strict_info", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![a.less_than(b)]
+        });
+
+        // Should panic (strict mode doesn't allow Info either)
+        cs.assert_no_comparison_issues();
+    }
+
+    #[test]
+    fn test_assert_strict_allows_safe_comparisons() {
+        // Test that assert_no_comparison_issues() does NOT panic when truly safe
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+        let table = cs.lookup_table_column();
+
+        // Add range checks
+        cs.lookup(|meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            vec![(a, table)]
+        });
+
+        cs.lookup(|meta| {
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![(b, table)]
+        });
+
+        cs.create_gate("safe_strict", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+            vec![a.less_than(b)]
+        });
+
+        // Should NOT panic
+        cs.assert_no_comparison_issues();
     }
 }

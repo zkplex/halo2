@@ -1,6 +1,6 @@
 # Range Checks Quick Start
 
-> **Full documentation**: See [RANGE_LOGIC.md](RANGE_LOGIC.md) for complete guide
+> **Full documentation**: See [RANGE_CHECK_OVERVIEW.md](RANGE_CHECK_OVERVIEW.md) for complete guide
 
 ## Why You Need This
 
@@ -125,18 +125,21 @@ let (cell, bits) = manager.assign_auto(&mut layouter, || "value", v)?;
 
 ## Common Pitfalls
 
-1. ❌ **Forgot to load table**: Call `.load()` before `.assign()`
-2. ❌ **Wrong k parameter**: For 16-bit table, need k ≥ 17
-3. ❌ **Multiple lookups on same column**: Use separate columns
-4. ❌ **Unsupported bit size**: Manager supports 8, 16, 32, 64 only
+1. ❌ **Forgot to load table**: Call `.load()` before `.assign()` - **will panic!**
+2. ❌ **Wrong k parameter**: For 16-bit table, need k ≥ 17 (2^17 = 131K rows)
+3. ❌ **Multiple lookups on same column**: Use separate columns - **will panic!**
+4. ❌ **Unsupported bit size**: Manager supports 8, 16, 32, 64 only - **will panic!**
+5. ❌ **Double-loading tables**: Call `.load()` only once per config - **will panic!**
+6. ❌ **Value exceeds field modulus**: num_bits must be < field modulus bits
+7. ❌ **Lookup threshold too high**: Custom threshold must be ≤ 20 (max 1M rows)
 
 ## Resources
 
-- **Full Documentation**: [RANGE_LOGIC.md](RANGE_LOGIC.md)
+- **Full Documentation**: [RANGE_CHECK_OVERVIEW.md](RANGE_CHECK_OVERVIEW.md)
 - **Source Code**: `src/plonk/gadgets/range_check_*.rs`
 - **Tests**: See `#[cfg(test)]` sections in source files
-- **Changelog**: See [RANGE_LOGIC.md#changelog](RANGE_LOGIC.md#changelog)
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
-**Ready to code?** Start with the example above, then read [RANGE_LOGIC.md](RANGE_LOGIC.md) for details!
+**Ready to code?** Start with the example above, then read [RANGE_CHECK_OVERVIEW.md](RANGE_CHECK_OVERVIEW.md) for details!

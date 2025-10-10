@@ -7,7 +7,9 @@ use std::ops::{Add, Mul, Neg, Range};
 
 use ff::{Field, PrimeField};
 
-use crate::plonk::field_comparison::{field_equal, field_less_than, field_not};
+use crate::plonk::field_comparison::{
+    unchecked_field_equal, unchecked_field_less_than, unchecked_field_not,
+};
 use crate::plonk::Assigned;
 use crate::{
     circuit,
@@ -94,21 +96,21 @@ enum Value<F: Field> {
 impl<F: PrimeField> Value<F> {
     fn less_than(self, rhs: Self) -> Self {
         match (self, rhs) {
-            (Value::Real(a), Value::Real(b)) => Value::Real(field_less_than(&a, &b)),
+            (Value::Real(a), Value::Real(b)) => Value::Real(unchecked_field_less_than(&a, &b)),
             _ => Value::Poison,
         }
     }
 
     fn equal(self, rhs: Self) -> Self {
         match (self, rhs) {
-            (Value::Real(a), Value::Real(b)) => Value::Real(field_equal(&a, &b)),
+            (Value::Real(a), Value::Real(b)) => Value::Real(unchecked_field_equal(&a, &b)),
             _ => Value::Poison,
         }
     }
 
     fn not(self) -> Self {
         match self {
-            Value::Real(a) => Value::Real(field_not(&a)),
+            Value::Real(a) => Value::Real(unchecked_field_not(&a)),
             _ => Value::Poison,
         }
     }

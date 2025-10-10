@@ -2,7 +2,7 @@ use std::iter;
 
 use super::super::{
     circuit::Expression,
-    field_comparison::{field_equal, field_less_than, field_not},
+    field_comparison::{unchecked_field_equal, unchecked_field_less_than, unchecked_field_not},
     ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX,
 };
 use super::Argument;
@@ -129,9 +129,9 @@ impl<C: CurveAffine> Evaluated<C> {
                             &|a, b| a + &b,
                             &|a, b| a * &b,
                             &|a, scalar| a * &scalar,
-                            &|a, b| field_less_than(&a, &b),
-                            &|a, b| field_equal(&a, &b),
-                            &|a| field_not(&a),
+                            &|a, b| unchecked_field_less_than(&a, &b),
+                            &|a, b| unchecked_field_equal(&a, &b),
+                            &|a| unchecked_field_not(&a),
                         )
                     })
                     .fold(C::Scalar::ZERO, |acc, eval| acc * &*theta + &eval)

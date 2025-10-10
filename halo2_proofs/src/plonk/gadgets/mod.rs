@@ -134,13 +134,13 @@
 //! ### Unknown Values and Hints
 //!
 //! ```ignore
-//! // Without hint: defaults to 64-bit (most expensive)
+//! // Without hint: defaults to 32-bit (balanced choice)
 //! let (cell, bits) = manager.assign_auto(
 //!     &mut layouter,
 //!     || "unknown",
 //!     Value::unknown(),
 //! )?;
-//! assert_eq!(bits, 64);
+//! assert_eq!(bits, 32);
 //!
 //! // With hint: optimizes for expected size
 //! let (cell, bits) = manager.assign_auto_with_hint(
@@ -177,3 +177,4 @@ pub mod range_check_lookup;
 pub mod range_check_bits;
 pub mod range_check_auto;
 pub mod range_check_manager;
+pub mod range_checked;

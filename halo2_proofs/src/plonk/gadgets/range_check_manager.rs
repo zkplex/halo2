@@ -88,14 +88,19 @@
 //!
 //! ## Unknown Values
 //!
+//! **⚠️ WARNING**: When using `Value::unknown()` (e.g., during key generation),
+//! the manager cannot inspect the value and must use a default or hint.
+//!
+//! **MEDIUM-4 FIX**: Defaults to 32-bit (not 64-bit) for better efficiency!
+//!
 //! ```ignore
-//! // Without hint, defaults to 64-bit (most expensive):
+//! // Without hint, defaults to 32-bit (balanced choice):
 //! let (cell, bits) = manager.assign_auto(
 //!     &mut layouter,
 //!     || "unknown",
 //!     Value::unknown()
 //! )?;
-//! assert_eq!(bits, 64);  // Uses maximum range
+//! assert_eq!(bits, 32);  // Defaults to 32-bit (covers 0 to ~4.3B)
 //!
 //! // With hint, uses optimal size:
 //! let (cell, bits) = manager.assign_auto_with_hint(
@@ -265,8 +270,8 @@ impl RangeCheckManager {
     /// This analyzes the value and picks the smallest range check that can
     /// accommodate it, maximizing efficiency.
     ///
-    /// **Note**: For `Value::unknown()`, this defaults to 64-bit (most expensive).
-    /// Use `assign_auto_with_hint()` to provide a hint for unknown values.
+    /// **Note**: For `Value::unknown()`, this defaults to 32-bit (balanced choice).
+    /// Use `assign_auto_with_hint()` to provide a hint for unknown values or if you need 64-bit.
     ///
     /// # Arguments
     ///
@@ -329,6 +334,19 @@ impl RangeCheckManager {
     /// only supports ranges up to 64 bits. Values requiring > 64 bits cannot be
     /// safely constrained by this manager.
     ///
+    /// # ⚠️ IMPORTANT: Default for Unknown Values
+    ///
+    /// **MEDIUM-4 FIX**: When `value` is `Value::unknown()` and no hint is provided,
+    /// this defaults to **32-bit** (33 constraints) instead of 64-bit (65 constraints).
+    ///
+    /// This balances safety and efficiency:
+    /// - 32-bit covers most practical values (0 to ~4.3 billion)
+    /// - Much more efficient than 64-bit default (saves 32 constraints!)
+    /// - If you need larger values, provide an explicit hint
+    ///
+    /// **Best Practice**: Always provide a hint for `Value::unknown()` to ensure
+    /// optimal constraint usage during key generation.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -346,9 +364,18 @@ impl RangeCheckManager {
     ///     &mut layouter,
     ///     || "amount",
     ///     Value::unknown(),
-    ///     Some(32),  // Uses 32-bit instead of default 64-bit
+    ///     Some(32),  // Explicit hint - best practice!
     /// )?;
     /// assert_eq!(bits, 32);
+    ///
+    /// // ⚠️ Without hint, defaults to 32-bit (not 64!)
+    /// let (cell, bits) = manager.assign_auto_with_hint(
+    ///     &mut layouter,
+    ///     || "amount",
+    ///     Value::unknown(),
+    ///     None,  // No hint - defaults to 32-bit
+    /// )?;
+    /// assert_eq!(bits, 32);  // Changed from 64 to 32 for efficiency
     /// ```
     pub fn assign_auto_with_hint<F: PrimeField>(
         &self,
@@ -369,8 +396,10 @@ impl RangeCheckManager {
             );
         }
 
-        // Analyze the value to determine optimal range
-        let mut bits = expected_bits_hint.unwrap_or(64); // Use hint or default to 64
+        // MEDIUM-4 FIX: Default to 32-bit instead of 64-bit for unknown values
+        // This is a better balance - 32-bit covers most practical values (up to ~4.3B)
+        // while being much more efficient (33 constraints vs 65 for 64-bit)
+        let mut bits = expected_bits_hint.unwrap_or(32); // Use hint or default to 32
 
         value.map(|v| {
             // If value is known, determine actual bit size (ignores hint)
@@ -502,50 +531,6 @@ impl RangeCheckManager {
         }
     }
 
-    /// Get cost estimate for a value.
-    ///
-    /// Returns (table_rows, constraints) for the optimal range check.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let (rows, constraints) = manager.estimate_cost(Value::known(F::from(1_000_000)));
-    /// println!("Will use {} table rows and {} constraints", rows, constraints);
-    /// ```
-    pub fn estimate_cost<F: PrimeField>(&self, value: Value<F>) -> (usize, usize) {
-        let mut bits = 64;
-        value.map(|v| {
-            bits = Self::determine_bit_size(&v);
-        });
-
-        match bits {
-            8 => (256, 1),           // 8-bit lookup: 256 rows, 1 lookup
-            16 => (65_536, 1),       // 16-bit lookup: 65K rows, 1 lookup
-            32 => (2, 33),           // 32-bit decomp: 2 rows, 33 constraints
-            64 => (2, 65),           // 64-bit decomp: 2 rows, 65 constraints
-            _ => (2, 65),
-        }
-    }
-
-    /// Returns statistics about configured ranges.
-    pub fn stats(&self) -> ManagerStats {
-        ManagerStats {
-            num_ranges: 4,
-            supported_bits: vec![8, 16, 32, 64],
-            total_table_rows: 256 + 65_536 + 2 + 2, // Sum of all tables
-        }
-    }
-}
-
-/// Statistics about the range check manager configuration.
-#[derive(Debug, Clone)]
-pub struct ManagerStats {
-    /// Number of range configurations
-    pub num_ranges: usize,
-    /// Supported bit sizes
-    pub supported_bits: Vec<usize>,
-    /// Total rows across all lookup tables
-    pub total_table_rows: usize,
 }
 
 #[cfg(test)]
@@ -638,24 +623,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cost_estimation() {
-        use crate::pasta::Fp;
-
-        let meta = &mut ConstraintSystem::<Fp>::default();
-        let manager = RangeCheckManager::configure(meta);
-
-        // Small value: uses 8-bit lookup
-        let (rows, constraints) = manager.estimate_cost(Value::known(Fp::from(42u64)));
-        assert_eq!(rows, 256);
-        assert_eq!(constraints, 1);
-
-        // Large value: uses 32-bit decomposition
-        let (rows, constraints) = manager.estimate_cost(Value::known(Fp::from(1_000_000u64)));
-        assert_eq!(rows, 2);
-        assert_eq!(constraints, 33);
-    }
-
-    #[test]
     fn test_explicit_bit_size() {
         #[derive(Default)]
         struct ExplicitCircuit {
@@ -696,19 +663,6 @@ mod tests {
         let circuit = ExplicitCircuit { value: 42 };
         let prover = MockProver::run(17, &circuit, vec![]).unwrap();
         assert_eq!(prover.verify(), Ok(()));
-    }
-
-    #[test]
-    fn test_stats() {
-        use crate::pasta::Fp;
-
-        let meta = &mut ConstraintSystem::<Fp>::default();
-        let manager = RangeCheckManager::configure(meta);
-
-        let stats = manager.stats();
-        assert_eq!(stats.num_ranges, 4);
-        assert_eq!(stats.supported_bits, vec![8, 16, 32, 64]);
-        assert_eq!(stats.total_table_rows, 256 + 65_536 + 2 + 2);
     }
 
     #[test]
@@ -919,7 +873,7 @@ mod tests {
         // Test hint selection logic directly
         // When value is unknown, hint should be used
         let test_with_hint = |hint: Option<usize>, expected: usize| {
-            let bits = hint.unwrap_or(64);
+            let bits = hint.unwrap_or(32);  // MEDIUM-4 FIX: Default changed to 32
             let expected_range = match bits {
                 0..=8 => 8,
                 9..=16 => 16,
@@ -933,7 +887,7 @@ mod tests {
         test_with_hint(Some(16), 16);
         test_with_hint(Some(32), 32);
         test_with_hint(Some(64), 64);
-        test_with_hint(None, 64);  // Default to 64 when no hint
+        test_with_hint(None, 32);  // MEDIUM-4 FIX: Default to 32 when no hint
     }
 
     #[test]
@@ -961,9 +915,9 @@ mod tests {
 
         // Test that the forwarding works correctly
         // assign_auto should call assign_auto_with_hint with None
-        // When value is unknown and hint is None, should default to 64 bits
-        let bits = None.unwrap_or(64);
-        assert_eq!(bits, 64);
+        // MEDIUM-4 FIX: When value is unknown and hint is None, should default to 32 bits
+        let bits = None.unwrap_or(32);
+        assert_eq!(bits, 32);
 
         // When value is known, should use determine_bit_size
         let small_value = Fp::from(42u64);

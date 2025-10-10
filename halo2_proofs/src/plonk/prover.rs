@@ -67,6 +67,11 @@ pub fn create_proof<
     // from the verification key.
     let meta = &pk.vk.cs;
 
+    // Security check: In debug builds, verify that the circuit doesn't have unsafe comparisons.
+    // This catches vulnerabilities during development before they reach production.
+    #[cfg(debug_assertions)]
+    meta.assert_no_unsafe_comparisons();
+
     struct InstanceSingle<C: CurveAffine> {
         pub instance_values: Vec<Polynomial<C::Scalar, LagrangeCoeff>>,
         pub instance_polys: Vec<Polynomial<C::Scalar, Coeff>>,
@@ -786,4 +791,190 @@ fn test_create_proof() {
         &mut transcript,
     )
     .expect("proof generation should not fail");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "UNSAFE COMPARISONS DETECTED")]
+fn test_create_proof_rejects_unsafe_comparisons() {
+    use crate::{
+        circuit::{Layouter, SimpleFloorPlanner, Value},
+        plonk::{keygen_pk, keygen_vk},
+        poly::Rotation,
+        transcript::{Blake2bWrite, Challenge255},
+    };
+    use pasta_curves::{EqAffine, Fp};
+    use rand_core::OsRng;
+
+    #[derive(Clone, Copy)]
+    struct UnsafeCircuit;
+
+    #[derive(Clone)]
+    struct UnsafeConfig {
+        a: Column<Advice>,
+        b: Column<Advice>,
+        s: Selector,
+    }
+
+    impl Circuit<Fp> for UnsafeCircuit {
+        type Config = UnsafeConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            *self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let a = meta.advice_column();
+            let b = meta.advice_column();
+            let s = meta.selector();
+
+            // This creates an UNSAFE comparison without range checks!
+            meta.create_gate("unsafe_less_than", |cells| {
+                let a = cells.query_advice(a, Rotation::cur());
+                let b = cells.query_advice(b, Rotation::cur());
+                let s = cells.query_selector(s);
+
+                // ❌ UNSAFE: a < b without range checks
+                vec![s * a.less_than(b)]
+            });
+
+            UnsafeConfig { a, b, s }
+        }
+
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            layouter.assign_region(
+                || "test",
+                |mut region| {
+                    config.s.enable(&mut region, 0)?;
+                    region.assign_advice(|| "a", config.a, 0, || Value::known(Fp::from(5)))?;
+                    region.assign_advice(|| "b", config.b, 0, || Value::known(Fp::from(10)))?;
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    let params: Params<EqAffine> = Params::new(3);
+    let vk = keygen_vk(&params, &UnsafeCircuit).expect("keygen_vk should not fail");
+    let pk = keygen_pk(&params, vk, &UnsafeCircuit).expect("keygen_pk should not fail");
+    let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
+
+    // This should PANIC in debug mode because the circuit has unsafe comparisons!
+    create_proof(
+        &params,
+        &pk,
+        &[UnsafeCircuit],
+        &[&[]],
+        OsRng,
+        &mut transcript,
+    )
+    .expect("proof generation should panic before reaching here");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "UNSAFE COMPARISONS DETECTED")]
+fn test_create_proof_rejects_incompatible_range_sizes() {
+    // Test that prover automatically detects incompatible range sizes in debug mode
+    use crate::{
+        circuit::{Layouter, SimpleFloorPlanner, Value},
+        plonk::{
+            gadgets::{range_check_bits::RangeCheckBitsConfig, range_check_lookup::RangeCheckLookupConfig},
+            keygen_pk, keygen_vk,
+        },
+        poly::Rotation,
+        transcript::{Blake2bWrite, Challenge255},
+    };
+    use pasta_curves::{EqAffine, Fp};
+    use rand_core::OsRng;
+
+    #[derive(Clone)]
+    struct IncompatibleRangesCircuit;
+
+    #[derive(Clone)]
+    struct IncompatibleConfig {
+        a: Column<Advice>,
+        b: Column<Advice>,
+        s: Selector,
+        range_a: RangeCheckLookupConfig,
+        range_b: RangeCheckBitsConfig,
+    }
+
+    impl Circuit<Fp> for IncompatibleRangesCircuit {
+        type Config = IncompatibleConfig;
+        type FloorPlanner = SimpleFloorPlanner;
+
+        fn without_witnesses(&self) -> Self {
+            Self
+        }
+
+        fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+            let a = meta.advice_column();
+            let b = meta.advice_column();
+            let s = meta.selector();
+
+            // Create range checks with INCOMPATIBLE sizes:
+            // Column A: 8-bit range [0, 255]
+            let range_a = RangeCheckLookupConfig::configure(meta, a, 8);
+
+            // Column B: 32-bit range [0, 2^32-1]
+            let range_b = RangeCheckBitsConfig::configure(meta, b, 32);
+
+            // Create a comparison between columns with incompatible ranges
+            // Difference: 24 bits → WarningSeverity::Error
+            meta.create_gate("incompatible_comparison", |cells| {
+                let a = cells.query_advice(a, Rotation::cur());
+                let b = cells.query_advice(b, Rotation::cur());
+                let s = cells.query_selector(s);
+
+                // ❌ UNSAFE: Comparing 8-bit vs 32-bit values!
+                // This is semantically incorrect - like comparing USD cents to Bitcoin satoshis
+                vec![s * a.less_than(b)]
+            });
+
+            IncompatibleConfig { a, b, s, range_a, range_b }
+        }
+
+        fn synthesize(
+            &self,
+            config: Self::Config,
+            mut layouter: impl Layouter<Fp>,
+        ) -> Result<(), Error> {
+            // Load the lookup tables (required!)
+            config.range_a.load(&mut layouter)?;
+            config.range_b.load(&mut layouter)?;
+
+            layouter.assign_region(
+                || "test",
+                |mut region| {
+                    config.s.enable(&mut region, 0)?;
+                    region.assign_advice(|| "a", config.a, 0, || Value::known(Fp::from(100)))?;
+                    region.assign_advice(|| "b", config.b, 0, || Value::known(Fp::from(1000)))?;
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    let params: Params<EqAffine> = Params::new(10);
+    let vk = keygen_vk(&params, &IncompatibleRangesCircuit).expect("keygen_vk should not fail");
+    let pk = keygen_pk(&params, vk, &IncompatibleRangesCircuit).expect("keygen_pk should not fail");
+    let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
+
+    // This should PANIC in debug mode because the circuit compares columns with
+    // incompatible range sizes (8 bit vs 32 bit = 24 bit difference → Error severity)
+    create_proof(
+        &params,
+        &pk,
+        &[IncompatibleRangesCircuit],
+        &[&[]],
+        OsRng,
+        &mut transcript,
+    )
+    .expect("proof generation should panic before reaching here");
 }

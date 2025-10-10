@@ -12,7 +12,9 @@ use super::{
     Basis, Coeff, EvaluationDomain, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation,
 };
 use crate::multicore;
-use crate::plonk::field_comparison::{field_equal, field_less_than, field_not};
+use crate::plonk::field_comparison::{
+    unchecked_field_equal, unchecked_field_less_than, unchecked_field_not,
+};
 
 /// Returns `(chunk_size, num_chunks)` suitable for processing the given polynomial length
 /// in the current parallelization environment.
@@ -208,7 +210,7 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
                     let mut lhs = recurse(a, ctx);
                     let rhs = recurse(b, ctx);
                     for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
-                        *lhs = field_less_than(lhs, rhs);
+                        *lhs = unchecked_field_less_than(lhs, rhs);
                     }
                     lhs
                 }
@@ -216,14 +218,14 @@ impl<E, F: Field, B: Basis> Evaluator<E, F, B> {
                     let mut lhs = recurse(a, ctx);
                     let rhs = recurse(b, ctx);
                     for (lhs, rhs) in lhs.iter_mut().zip(rhs.iter()) {
-                        *lhs = field_equal(lhs, rhs);
+                        *lhs = unchecked_field_equal(lhs, rhs);
                     }
                     lhs
                 }
                 Ast::Not(a) => {
                     let mut lhs = recurse(a, ctx);
                     for lhs in lhs.iter_mut() {
-                        *lhs = field_not(lhs);
+                        *lhs = unchecked_field_not(lhs);
                     }
                     lhs
                 }

@@ -73,7 +73,10 @@
 
 use crate::{
     circuit::{AssignedCell, Layouter, Value},
-    plonk::{Advice, Column, ConstraintSystem, Error, TableColumn},
+    plonk::{
+        gadgets::range_checked::{RangeCheckAssignable, RangeChecked},
+        Advice, Column, ConstraintSystem, Error, TableColumn,
+    },
     poly::Rotation,
 };
 use ff::PrimeField;
@@ -184,6 +187,17 @@ impl RangeCheckLookupConfig {
         &self,
         layouter: &mut impl Layouter<F>,
     ) -> Result<(), Error> {
+        // SECURITY FIX (MEDIUM-3): Prevent double-loading of lookup tables
+        // Loading the same table twice would duplicate rows, causing unpredictable
+        // verification behavior. This check runs in ALL builds to catch this bug.
+        assert!(
+            !self.loaded.get(),
+            "SECURITY ERROR: load() was already called! \
+             Lookup tables can only be loaded once. \
+             Double-loading would duplicate table rows and break verification. \
+             Remove the duplicate load() call from your synthesize() function."
+        );
+
         let range_size = 1usize << self.num_bits;
 
         let result = layouter.assign_table(
@@ -244,12 +258,14 @@ impl RangeCheckLookupConfig {
         value: Value<F>,
     ) -> Result<AssignedCell<F, F>, Error> {
         // SECURITY FIX (CRITICAL-4): Check that load() was called
-        // In debug mode, panic with helpful message if table not loaded
-        debug_assert!(
+        // CRITICAL: This MUST be assert!, not debug_assert!
+        // In release mode, forgetting load() would cause silent constraint failure
+        assert!(
             self.loaded.get(),
-            "load() must be called before assign()! \
+            "CRITICAL SECURITY ERROR: load() must be called before assign()! \
              The lookup table is not loaded yet. \
-             Call config.load(&mut layouter)? in synthesize() before assigning values."
+             Call config.load(&mut layouter)? in synthesize() before assigning values. \
+             This check runs in BOTH debug and release modes to prevent silent failures."
         );
 
         layouter.assign_region(
@@ -263,6 +279,38 @@ impl RangeCheckLookupConfig {
                 )
             },
         )
+    }
+
+    /// Assign a value and return it wrapped in `RangeChecked<F, BITS>`.
+    ///
+    /// Returns a `RangeChecked` wrapper that tracks the bit size at the type level.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let config = RangeCheckLookupConfig::configure(meta, col, 16);
+    /// config.load(&mut layouter)?;
+    ///
+    /// let checked = config.assign_checked::<_, 16>(
+    ///     &mut layouter,
+    ///     || "my_value",
+    ///     Value::known(F::from(1000)),
+    /// )?;
+    /// ```
+    pub fn assign_checked<F: PrimeField, const BITS: usize>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        annotation: impl Fn() -> String,
+        value: Value<F>,
+    ) -> Result<RangeChecked<F, BITS>, Error> {
+        assert_eq!(
+            BITS, self.num_bits,
+            "Type parameter BITS ({}) must match configured num_bits ({})",
+            BITS, self.num_bits
+        );
+
+        let cell = self.assign(layouter, annotation, value)?;
+        Ok(RangeChecked::new_unchecked(cell))
     }
 
     /// Returns the maximum value that can be represented.
@@ -305,10 +353,17 @@ impl RangeCheckLookupConfig {
         // For num_bits=64: (1u64 << 64) would overflow (caught above)
         (1u64 << self.num_bits) - 1
     }
+}
 
-    /// Returns the number of rows in the lookup table.
-    pub fn table_size(&self) -> usize {
-        1usize << self.num_bits
+// Implement RangeCheckAssignable trait to support narrowing operations
+impl<F: PrimeField> RangeCheckAssignable<F> for RangeCheckLookupConfig {
+    fn assign_checked<const BITS: usize>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        annotation: impl Fn() -> String + Copy,
+        value: Value<F>,
+    ) -> Result<RangeChecked<F, BITS>, Error> {
+        self.assign_checked(layouter, annotation, value)
     }
 }
 
@@ -406,5 +461,45 @@ mod tests {
 
         // This should panic - 256 bits >= 255 bits (field modulus)
         RangeCheckLookupConfig::configure(&mut meta, col, 256);
+    }
+
+    #[test]
+    #[should_panic(expected = "load() was already called")]
+    fn test_double_load_protection() {
+        // SECURITY FIX (MEDIUM-3): Test that double-loading is prevented
+        #[derive(Default)]
+        struct DoubleLoadCircuit;
+
+        impl Circuit<Fp> for DoubleLoadCircuit {
+            type Config = RangeCheckLookupConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self::default()
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let value_col = meta.advice_column();
+                RangeCheckLookupConfig::configure(meta, value_col, 8)
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                // First load - OK
+                config.load(&mut layouter)?;
+
+                // Second load - should panic!
+                config.load(&mut layouter)?;
+
+                Ok(())
+            }
+        }
+
+        let circuit = DoubleLoadCircuit::default();
+        let _ = MockProver::run(9, &circuit, vec![]);
+        // Should panic before we get here
     }
 }

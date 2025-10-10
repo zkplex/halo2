@@ -9,7 +9,15 @@
 //! These comparisons are NOT field arithmetic comparisons. They compare the
 //! canonical little-endian byte representation of field elements as if they
 //! were unsigned integers.
+//!
+//! # Type-Safe Comparisons
+//!
+//! This module also provides type-safe comparison functions that work with
+//! `RangeChecked<F, BITS>` values. These functions ensure at compile-time
+//! that both values have been range-checked to the same bit size before
+//! comparison.
 
+use crate::{circuit::Value, plonk::gadgets::range_checked::RangeChecked};
 use ff::PrimeField;
 use std::cmp::Ordering;
 
@@ -66,16 +74,14 @@ pub fn compare_field_elements<F: PrimeField>(a: &F, b: &F) -> Ordering {
     Ordering::Equal
 }
 
-/// Returns F::ONE if a < b (as unsigned integers), F::ZERO otherwise.
+/// **UNCHECKED**: Returns F::ONE if a < b (as unsigned integers), F::ZERO otherwise.
 ///
-/// This function is used in constraint evaluation to implement the LessThan
-/// operation for field elements.
+/// ⚠️ **WARNING**: This is a low-level function for internal use (verifier, prover).
+/// It does NOT add range check constraints - only computes witness values.
 ///
-/// # Performance
-///
-/// Includes fast-path optimizations for common cases.
+/// For user code, use the type-safe `field_less_than` that works with `RangeChecked` values.
 #[inline]
-pub fn field_less_than<F: PrimeField>(a: &F, b: &F) -> F {
+pub fn unchecked_field_less_than<F: PrimeField>(a: &F, b: &F) -> F {
     // Fast path: if equal, definitely not less than
     if a == b {
         return F::ZERO;
@@ -87,12 +93,13 @@ pub fn field_less_than<F: PrimeField>(a: &F, b: &F) -> F {
     }
 }
 
-/// Returns F::ONE if a == b, F::ZERO otherwise.
+/// **UNCHECKED**: Returns F::ONE if a == b, F::ZERO otherwise.
 ///
-/// This function is used in constraint evaluation to implement the Equal
-/// operation for field elements.
+/// ⚠️ **WARNING**: This is a low-level function for internal use (verifier, prover).
+///
+/// For user code, use the type-safe `field_equal` that works with `RangeChecked` values.
 #[inline]
-pub fn field_equal<F: PrimeField>(a: &F, b: &F) -> F {
+pub fn unchecked_field_equal<F: PrimeField>(a: &F, b: &F) -> F {
     if a == b {
         F::ONE
     } else {
@@ -100,13 +107,13 @@ pub fn field_equal<F: PrimeField>(a: &F, b: &F) -> F {
     }
 }
 
-/// Returns F::ONE if a == F::ZERO, F::ZERO otherwise.
+/// **UNCHECKED**: Returns F::ONE if a == F::ZERO, F::ZERO otherwise.
 ///
-/// This function is used in constraint evaluation to implement the Not
-/// operation for field elements (treating them as boolean values where
-/// F::ZERO represents false and any non-zero value represents true).
+/// ⚠️ **WARNING**: This is a low-level function for internal use (verifier, prover).
+///
+/// Treats field elements as boolean values where F::ZERO = false, non-zero = true.
 #[inline]
-pub fn field_not<F: PrimeField>(a: &F) -> F {
+pub fn unchecked_field_not<F: PrimeField>(a: &F) -> F {
     if *a == F::ZERO {
         F::ONE
     } else {
@@ -114,16 +121,12 @@ pub fn field_not<F: PrimeField>(a: &F) -> F {
     }
 }
 
-/// Returns F::ONE if a <= b (as unsigned integers), F::ZERO otherwise.
+/// **UNCHECKED**: Returns F::ONE if a <= b (as unsigned integers), F::ZERO otherwise.
 ///
-/// This is equivalent to `a < b OR a == b`, but optimized for the common case.
-///
-/// # Performance
-///
-/// Includes fast-path optimizations for equality.
+/// ⚠️ **WARNING**: Low-level function for internal use. No range check constraints.
 #[inline]
 #[allow(dead_code)]
-pub fn field_less_than_or_equal<F: PrimeField>(a: &F, b: &F) -> F {
+pub fn unchecked_field_less_than_or_equal<F: PrimeField>(a: &F, b: &F) -> F {
     // Fast path: if equal, return true
     if a == b {
         return F::ONE;
@@ -135,16 +138,12 @@ pub fn field_less_than_or_equal<F: PrimeField>(a: &F, b: &F) -> F {
     }
 }
 
-/// Returns F::ONE if a > b (as unsigned integers), F::ZERO otherwise.
+/// **UNCHECKED**: Returns F::ONE if a > b (as unsigned integers), F::ZERO otherwise.
 ///
-/// This is the inverse of `field_less_than_or_equal`.
-///
-/// # Performance
-///
-/// Includes fast-path optimizations for equality.
+/// ⚠️ **WARNING**: Low-level function for internal use. No range check constraints.
 #[inline]
 #[allow(dead_code)]
-pub fn field_greater_than<F: PrimeField>(a: &F, b: &F) -> F {
+pub fn unchecked_field_greater_than<F: PrimeField>(a: &F, b: &F) -> F {
     // Fast path: if equal, return false
     if a == b {
         return F::ZERO;
@@ -156,16 +155,12 @@ pub fn field_greater_than<F: PrimeField>(a: &F, b: &F) -> F {
     }
 }
 
-/// Returns F::ONE if a >= b (as unsigned integers), F::ZERO otherwise.
+/// **UNCHECKED**: Returns F::ONE if a >= b (as unsigned integers), F::ZERO otherwise.
 ///
-/// This is equivalent to `a > b OR a == b`, but optimized for the common case.
-///
-/// # Performance
-///
-/// Includes fast-path optimizations for equality.
+/// ⚠️ **WARNING**: Low-level function for internal use. No range check constraints.
 #[inline]
 #[allow(dead_code)]
-pub fn field_greater_than_or_equal<F: PrimeField>(a: &F, b: &F) -> F {
+pub fn unchecked_field_greater_than_or_equal<F: PrimeField>(a: &F, b: &F) -> F {
     // Fast path: if equal, return true
     if a == b {
         return F::ONE;
@@ -177,31 +172,12 @@ pub fn field_greater_than_or_equal<F: PrimeField>(a: &F, b: &F) -> F {
     }
 }
 
-/// Returns F::ONE if min <= value <= max (as unsigned integers), F::ZERO otherwise.
+/// **UNCHECKED**: Returns F::ONE if min <= value <= max (as unsigned integers), F::ZERO otherwise.
 ///
-/// This is a common pattern for range checks and is optimized to minimize
-/// the number of comparisons.
-///
-/// # Performance
-///
-/// This function performs at most 2 comparisons and includes fast-path
-/// optimizations for boundary cases.
-///
-/// # Example
-///
-/// ```ignore
-/// use halo2_proofs::plonk::field_comparison::field_in_range;
-/// use pasta_curves::pallas::Base;
-///
-/// let value = Base::from(50);
-/// let min = Base::from(10);
-/// let max = Base::from(100);
-///
-/// assert_eq!(field_in_range(&value, &min, &max), Base::ONE);
-/// ```
+/// ⚠️ **WARNING**: Low-level function for internal use. No range check constraints.
 #[inline]
 #[allow(dead_code)]
-pub fn field_in_range<F: PrimeField>(value: &F, min: &F, max: &F) -> F {
+pub fn unchecked_field_in_range<F: PrimeField>(value: &F, min: &F, max: &F) -> F {
     // Fast path: check boundaries
     if value == min || value == max {
         return F::ONE;
@@ -222,6 +198,127 @@ pub fn field_in_range<F: PrimeField>(value: &F, min: &F, max: &F) -> F {
     } else {
         F::ZERO
     }
+}
+
+// ============================================================================
+// Type-Safe Comparison Functions for RangeChecked Values
+// ============================================================================
+
+/// Compares two range-checked values as unsigned integers.
+///
+/// Both values must have been range-checked to the same number of bits.
+/// This is enforced at compile-time through the BITS type parameter.
+///
+/// Returns a witness value (may be unknown during key generation).
+///
+/// # Example
+///
+/// ```ignore
+/// let a: RangeChecked<F, 16> = config.assign_checked(...)?;
+/// let b: RangeChecked<F, 16> = config.assign_checked(...)?;
+///
+/// // Compile-time safe comparison
+/// let ordering: Value<Ordering> = compare_range_checked(&a, &b);
+/// ```
+#[inline]
+#[allow(dead_code)]
+pub fn compare_range_checked<F: PrimeField, const BITS: usize>(
+    a: &RangeChecked<F, BITS>,
+    b: &RangeChecked<F, BITS>,
+) -> Value<Ordering> {
+    // Extract values and compare using witness values
+    a.value()
+        .zip(b.value())
+        .map(|(a_val, b_val)| compare_field_elements(&a_val, &b_val))
+}
+
+/// Returns F::ONE if a < b, F::ZERO otherwise.
+///
+/// Both values must have been range-checked to the same number of bits.
+///
+/// Returns a witness value (may be unknown during key generation).
+///
+/// # Example
+///
+/// ```ignore
+/// let a: RangeChecked<F, 16> = config.assign_checked(...)?;
+/// let b: RangeChecked<F, 16> = config.assign_checked(...)?;
+///
+/// let result: Value<F> = field_less_than(&a, &b);
+/// ```
+#[inline]
+#[allow(dead_code)]
+pub fn field_less_than<F: PrimeField, const BITS: usize>(
+    a: &RangeChecked<F, BITS>,
+    b: &RangeChecked<F, BITS>,
+) -> Value<F> {
+    a.value()
+        .zip(b.value())
+        .map(|(a_val, b_val)| unchecked_field_less_than(&a_val, &b_val))
+}
+
+/// Returns F::ONE if a <= b, F::ZERO otherwise.
+///
+/// Both values must have been range-checked to the same number of bits.
+///
+/// Returns a witness value (may be unknown during key generation).
+#[inline]
+#[allow(dead_code)]
+pub fn field_less_than_or_equal<F: PrimeField, const BITS: usize>(
+    a: &RangeChecked<F, BITS>,
+    b: &RangeChecked<F, BITS>,
+) -> Value<F> {
+    a.value()
+        .zip(b.value())
+        .map(|(a_val, b_val)| unchecked_field_less_than_or_equal(&a_val, &b_val))
+}
+
+/// Returns F::ONE if a > b, F::ZERO otherwise.
+///
+/// Both values must have been range-checked to the same number of bits.
+///
+/// Returns a witness value (may be unknown during key generation).
+#[inline]
+#[allow(dead_code)]
+pub fn field_greater_than<F: PrimeField, const BITS: usize>(
+    a: &RangeChecked<F, BITS>,
+    b: &RangeChecked<F, BITS>,
+) -> Value<F> {
+    a.value()
+        .zip(b.value())
+        .map(|(a_val, b_val)| unchecked_field_greater_than(&a_val, &b_val))
+}
+
+/// Returns F::ONE if a >= b, F::ZERO otherwise.
+///
+/// Both values must have been range-checked to the same number of bits.
+///
+/// Returns a witness value (may be unknown during key generation).
+#[inline]
+#[allow(dead_code)]
+pub fn field_greater_than_or_equal<F: PrimeField, const BITS: usize>(
+    a: &RangeChecked<F, BITS>,
+    b: &RangeChecked<F, BITS>,
+) -> Value<F> {
+    a.value()
+        .zip(b.value())
+        .map(|(a_val, b_val)| unchecked_field_greater_than_or_equal(&a_val, &b_val))
+}
+
+/// Returns F::ONE if a == b, F::ZERO otherwise.
+///
+/// Both values must have been range-checked to the same number of bits.
+///
+/// Returns a witness value (may be unknown during key generation).
+#[inline]
+#[allow(dead_code)]
+pub fn field_equal<F: PrimeField, const BITS: usize>(
+    a: &RangeChecked<F, BITS>,
+    b: &RangeChecked<F, BITS>,
+) -> Value<F> {
+    a.value()
+        .zip(b.value())
+        .map(|(a_val, b_val)| unchecked_field_equal(&a_val, &b_val))
 }
 
 #[cfg(test)]
@@ -253,29 +350,29 @@ mod tests {
     }
 
     #[test]
-    fn test_field_less_than() {
+    fn test_unchecked_field_less_than() {
         let a = Base::from(100);
         let b = Base::from(200);
-        assert_eq!(field_less_than(&a, &b), Base::ONE);
-        assert_eq!(field_less_than(&b, &a), Base::ZERO);
-        assert_eq!(field_less_than(&a, &a), Base::ZERO);
+        assert_eq!(unchecked_field_less_than(&a, &b), Base::ONE);
+        assert_eq!(unchecked_field_less_than(&b, &a), Base::ZERO);
+        assert_eq!(unchecked_field_less_than(&a, &a), Base::ZERO);
     }
 
     #[test]
-    fn test_field_equal() {
+    fn test_unchecked_field_equal() {
         let a = Base::from(100);
         let b = Base::from(100);
         let c = Base::from(200);
-        assert_eq!(field_equal(&a, &b), Base::ONE);
-        assert_eq!(field_equal(&a, &c), Base::ZERO);
+        assert_eq!(unchecked_field_equal(&a, &b), Base::ONE);
+        assert_eq!(unchecked_field_equal(&a, &c), Base::ZERO);
     }
 
     #[test]
-    fn test_field_not() {
+    fn test_unchecked_field_not() {
         let zero = Base::ZERO;
         let one = Base::ONE;
-        assert_eq!(field_not(&zero), Base::ONE);
-        assert_eq!(field_not(&one), Base::ZERO);
+        assert_eq!(unchecked_field_not(&zero), Base::ONE);
+        assert_eq!(unchecked_field_not(&one), Base::ZERO);
     }
 
     // Property-based tests
@@ -298,7 +395,7 @@ mod tests {
         for &val in &values {
             let x = Base::from(val);
             assert_eq!(compare_field_elements(&x, &x), Ordering::Equal);
-            assert_eq!(field_equal(&x, &x), Base::ONE);
+            assert_eq!(unchecked_field_equal(&x, &x), Base::ONE);
         }
     }
 
@@ -314,7 +411,7 @@ mod tests {
 
     #[test]
     fn test_less_than_consistency() {
-        // field_less_than should be consistent with compare_field_elements
+        // unchecked_field_less_than should be consistent with compare_field_elements
         let test_pairs = [
             (10u64, 20u64),
             (0, 1),
@@ -327,7 +424,7 @@ mod tests {
             let b = Base::from(b_val);
 
             let cmp_result = compare_field_elements(&a, &b);
-            let lt_result = field_less_than(&a, &b);
+            let lt_result = unchecked_field_less_than(&a, &b);
 
             let expected = if matches!(cmp_result, Ordering::Less) {
                 Base::ONE
@@ -352,21 +449,21 @@ mod tests {
 
         assert_eq!(compare_field_elements(&zero, &zero), Ordering::Equal);
         assert_eq!(compare_field_elements(&zero, &one), Ordering::Less);
-        assert_eq!(field_less_than(&zero, &one), Base::ONE);
+        assert_eq!(unchecked_field_less_than(&zero, &one), Base::ONE);
 
         // Test large values
         let large = Base::from(u64::MAX);
         assert_eq!(compare_field_elements(&one, &large), Ordering::Less);
-        assert_eq!(field_less_than(&one, &large), Base::ONE);
+        assert_eq!(unchecked_field_less_than(&one, &large), Base::ONE);
     }
 
     #[test]
     fn test_not_boolean_semantics() {
         // not(0) = 1, not(anything else) = 0
-        assert_eq!(field_not(&Base::ZERO), Base::ONE);
-        assert_eq!(field_not(&Base::ONE), Base::ZERO);
-        assert_eq!(field_not(&Base::from(2)), Base::ZERO);
-        assert_eq!(field_not(&Base::from(u64::MAX)), Base::ZERO);
+        assert_eq!(unchecked_field_not(&Base::ZERO), Base::ONE);
+        assert_eq!(unchecked_field_not(&Base::ONE), Base::ZERO);
+        assert_eq!(unchecked_field_not(&Base::from(2)), Base::ZERO);
+        assert_eq!(unchecked_field_not(&Base::from(u64::MAX)), Base::ZERO);
     }
 
     #[test]
@@ -376,57 +473,57 @@ mod tests {
         let b = Base::from(3);
         let c = a + b; // 8
 
-        assert_eq!(field_equal(&c, &Base::from(8)), Base::ONE);
-        assert_eq!(field_equal(&c, &Base::from(7)), Base::ZERO);
+        assert_eq!(unchecked_field_equal(&c, &Base::from(8)), Base::ONE);
+        assert_eq!(unchecked_field_equal(&c, &Base::from(7)), Base::ZERO);
     }
 
     #[test]
-    fn test_field_less_than_or_equal() {
+    fn test_unchecked_field_less_than_or_equal() {
         let a = Base::from(100);
         let b = Base::from(200);
-        assert_eq!(field_less_than_or_equal(&a, &b), Base::ONE);
-        assert_eq!(field_less_than_or_equal(&b, &a), Base::ZERO);
-        assert_eq!(field_less_than_or_equal(&a, &a), Base::ONE);
+        assert_eq!(unchecked_field_less_than_or_equal(&a, &b), Base::ONE);
+        assert_eq!(unchecked_field_less_than_or_equal(&b, &a), Base::ZERO);
+        assert_eq!(unchecked_field_less_than_or_equal(&a, &a), Base::ONE);
     }
 
     #[test]
-    fn test_field_greater_than() {
+    fn test_unchecked_field_greater_than() {
         let a = Base::from(200);
         let b = Base::from(100);
-        assert_eq!(field_greater_than(&a, &b), Base::ONE);
-        assert_eq!(field_greater_than(&b, &a), Base::ZERO);
-        assert_eq!(field_greater_than(&a, &a), Base::ZERO);
+        assert_eq!(unchecked_field_greater_than(&a, &b), Base::ONE);
+        assert_eq!(unchecked_field_greater_than(&b, &a), Base::ZERO);
+        assert_eq!(unchecked_field_greater_than(&a, &a), Base::ZERO);
     }
 
     #[test]
-    fn test_field_greater_than_or_equal() {
+    fn test_unchecked_field_greater_than_or_equal() {
         let a = Base::from(200);
         let b = Base::from(100);
-        assert_eq!(field_greater_than_or_equal(&a, &b), Base::ONE);
-        assert_eq!(field_greater_than_or_equal(&b, &a), Base::ZERO);
-        assert_eq!(field_greater_than_or_equal(&a, &a), Base::ONE);
+        assert_eq!(unchecked_field_greater_than_or_equal(&a, &b), Base::ONE);
+        assert_eq!(unchecked_field_greater_than_or_equal(&b, &a), Base::ZERO);
+        assert_eq!(unchecked_field_greater_than_or_equal(&a, &a), Base::ONE);
     }
 
     #[test]
-    fn test_field_in_range() {
+    fn test_unchecked_field_in_range() {
         let value = Base::from(50);
         let min = Base::from(10);
         let max = Base::from(100);
 
         // Value in range
-        assert_eq!(field_in_range(&value, &min, &max), Base::ONE);
+        assert_eq!(unchecked_field_in_range(&value, &min, &max), Base::ONE);
 
         // Value at boundaries
-        assert_eq!(field_in_range(&min, &min, &max), Base::ONE);
-        assert_eq!(field_in_range(&max, &min, &max), Base::ONE);
+        assert_eq!(unchecked_field_in_range(&min, &min, &max), Base::ONE);
+        assert_eq!(unchecked_field_in_range(&max, &min, &max), Base::ONE);
 
         // Value below range
         let below = Base::from(5);
-        assert_eq!(field_in_range(&below, &min, &max), Base::ZERO);
+        assert_eq!(unchecked_field_in_range(&below, &min, &max), Base::ZERO);
 
         // Value above range
         let above = Base::from(150);
-        assert_eq!(field_in_range(&above, &min, &max), Base::ZERO);
+        assert_eq!(unchecked_field_in_range(&above, &min, &max), Base::ZERO);
     }
 
     #[test]
@@ -448,7 +545,7 @@ mod tests {
             // Test <= consistency
             let expected_lte = matches!(cmp, Ordering::Less | Ordering::Equal);
             assert_eq!(
-                field_less_than_or_equal(&a, &b) == Base::ONE,
+                unchecked_field_less_than_or_equal(&a, &b) == Base::ONE,
                 expected_lte,
                 "Inconsistency for {} <= {}: cmp={:?}",
                 a_val,
@@ -459,7 +556,7 @@ mod tests {
             // Test > consistency
             let expected_gt = matches!(cmp, Ordering::Greater);
             assert_eq!(
-                field_greater_than(&a, &b) == Base::ONE,
+                unchecked_field_greater_than(&a, &b) == Base::ONE,
                 expected_gt,
                 "Inconsistency for {} > {}: cmp={:?}",
                 a_val,
@@ -470,7 +567,7 @@ mod tests {
             // Test >= consistency
             let expected_gte = matches!(cmp, Ordering::Greater | Ordering::Equal);
             assert_eq!(
-                field_greater_than_or_equal(&a, &b) == Base::ONE,
+                unchecked_field_greater_than_or_equal(&a, &b) == Base::ONE,
                 expected_gte,
                 "Inconsistency for {} >= {}: cmp={:?}",
                 a_val,
@@ -487,17 +584,17 @@ mod tests {
         let one = Base::ONE;
         let ten = Base::from(10);
 
-        assert_eq!(field_in_range(&zero, &zero, &ten), Base::ONE);
-        assert_eq!(field_in_range(&ten, &zero, &ten), Base::ONE);
-        assert_eq!(field_in_range(&one, &zero, &ten), Base::ONE);
+        assert_eq!(unchecked_field_in_range(&zero, &zero, &ten), Base::ONE);
+        assert_eq!(unchecked_field_in_range(&ten, &zero, &ten), Base::ONE);
+        assert_eq!(unchecked_field_in_range(&one, &zero, &ten), Base::ONE);
 
         // Test single-value range
-        assert_eq!(field_in_range(&one, &one, &one), Base::ONE);
-        assert_eq!(field_in_range(&zero, &one, &one), Base::ZERO);
-        assert_eq!(field_in_range(&ten, &one, &one), Base::ZERO);
+        assert_eq!(unchecked_field_in_range(&one, &one, &one), Base::ONE);
+        assert_eq!(unchecked_field_in_range(&zero, &one, &one), Base::ZERO);
+        assert_eq!(unchecked_field_in_range(&ten, &one, &one), Base::ZERO);
 
         // Test inverted range (min > max) - should always return ZERO
-        assert_eq!(field_in_range(&one, &ten, &zero), Base::ZERO);
+        assert_eq!(unchecked_field_in_range(&one, &ten, &zero), Base::ZERO);
     }
 
     #[test]
@@ -522,54 +619,54 @@ mod tests {
             elapsed.as_nanos() as f64 / iterations as f64
         );
 
-        // Benchmark field_less_than
+        // Benchmark unchecked_field_less_than
         let start = Instant::now();
         for _ in 0..iterations {
-            let _ = field_less_than(&a, &b);
+            let _ = unchecked_field_less_than(&a, &b);
         }
         let elapsed = start.elapsed();
         println!(
-            "field_less_than: {} iterations in {:?} ({:.2} ns/op)",
+            "unchecked_field_less_than: {} iterations in {:?} ({:.2} ns/op)",
             iterations,
             elapsed,
             elapsed.as_nanos() as f64 / iterations as f64
         );
 
-        // Benchmark field_equal (fast path)
+        // Benchmark unchecked_field_equal (fast path)
         let c = a;
         let start = Instant::now();
         for _ in 0..iterations {
-            let _ = field_equal(&a, &c);
+            let _ = unchecked_field_equal(&a, &c);
         }
         let elapsed = start.elapsed();
         println!(
-            "field_equal (same value): {} iterations in {:?} ({:.2} ns/op)",
+            "unchecked_field_equal (same value): {} iterations in {:?} ({:.2} ns/op)",
             iterations,
             elapsed,
             elapsed.as_nanos() as f64 / iterations as f64
         );
 
-        // Benchmark field_equal (different values)
+        // Benchmark unchecked_field_equal (different values)
         let start = Instant::now();
         for _ in 0..iterations {
-            let _ = field_equal(&a, &b);
+            let _ = unchecked_field_equal(&a, &b);
         }
         let elapsed = start.elapsed();
         println!(
-            "field_equal (different): {} iterations in {:?} ({:.2} ns/op)",
+            "unchecked_field_equal (different): {} iterations in {:?} ({:.2} ns/op)",
             iterations,
             elapsed,
             elapsed.as_nanos() as f64 / iterations as f64
         );
 
-        // Benchmark field_not
+        // Benchmark unchecked_field_not
         let start = Instant::now();
         for _ in 0..iterations {
-            let _ = field_not(&a);
+            let _ = unchecked_field_not(&a);
         }
         let elapsed = start.elapsed();
         println!(
-            "field_not: {} iterations in {:?} ({:.2} ns/op)",
+            "unchecked_field_not: {} iterations in {:?} ({:.2} ns/op)",
             iterations,
             elapsed,
             elapsed.as_nanos() as f64 / iterations as f64

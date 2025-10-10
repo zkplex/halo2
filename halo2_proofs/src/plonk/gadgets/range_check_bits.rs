@@ -42,8 +42,13 @@
 //!
 //! ## Truncation Detection
 //!
-//! In debug builds, the gadget panics if a value has non-zero bits beyond
-//! `num_bits`, catching silent truncation bugs early.
+//! **SECURITY FIX (SERIOUS-1)**: The built-in `decompose_value()` function now
+//! checks for truncation in BOTH debug and release builds, preventing silent
+//! truncation bugs in production.
+//!
+//! **⚠️ CRITICAL WARNING**: If you implement custom bit decomposition logic,
+//! you MUST include truncation checks! Always prefer using the public
+//! `RangeCheckBitsConfig::decompose_value()` utility function to avoid this risk.
 //!
 //! # Example
 //!
@@ -85,21 +90,25 @@
 //! // let config = RangeCheckBitsConfig::configure(meta, col, 256);  // ❌ PANIC
 //! ```
 //!
-//! ## Truncation Detection (Debug Only)
+//! ## Truncation Detection
 //!
 //! ```ignore
-//! // In debug mode, this panics if value doesn't fit:
+//! // SECURITY FIX: Truncation is now detected in BOTH debug and release modes!
 //! let config = RangeCheckBitsConfig::configure(meta, col, 8);  // 8-bit range
-//! // Value 300 = 0b100101100 (9 bits) - will panic in debug!
-//! // config.assign(&mut layouter, || "too_large", Value::known(F::from(300)))?;  // ❌ Debug panic
+//! config.load(&mut layouter)?;
 //!
-//! // In release mode, the reconstruction constraint will fail instead,
-//! // providing cryptographic soundness.
+//! // Value 300 = 0b100101100 (9 bits) - will fail with Error::Synthesis in ALL builds!
+//! // config.assign(&mut layouter, || "too_large", Value::known(F::from(300)))?;  // ❌ Fails
+//!
+//! // The reconstruction constraint provides additional cryptographic soundness.
 //! ```
 
 use crate::{
     circuit::{AssignedCell, Layouter, Value},
-    plonk::{Advice, Column, ConstraintSystem, Error, Expression, Selector, TableColumn},
+    plonk::{
+        gadgets::range_checked::{RangeCheckAssignable, RangeChecked},
+        Advice, Column, ConstraintSystem, Error, Expression, Selector, TableColumn,
+    },
     poly::Rotation,
 };
 use ff::PrimeField;
@@ -274,6 +283,17 @@ impl RangeCheckBitsConfig {
         &self,
         layouter: &mut impl Layouter<F>,
     ) -> Result<(), Error> {
+        // SECURITY FIX (MEDIUM-3): Prevent double-loading of lookup tables
+        // Loading the same bit table twice would duplicate rows, causing unpredictable
+        // verification behavior. This check runs in ALL builds to catch this bug.
+        assert!(
+            !self.loaded.get(),
+            "SECURITY ERROR: load() was already called! \
+             Lookup tables can only be loaded once. \
+             Double-loading would duplicate table rows and break verification. \
+             Remove the duplicate load() call from your synthesize() function."
+        );
+
         let result = layouter.assign_table(
             || "bit_table",
             |mut table| {
@@ -303,6 +323,9 @@ impl RangeCheckBitsConfig {
 
     /// Decompose a value into bits (least significant first).
     ///
+    /// **PUBLIC UTILITY**: This function is intentionally public to allow developers
+    /// to reuse the safe bit decomposition logic instead of reimplementing it.
+    ///
     /// # Errors
     ///
     /// Returns `Error::Synthesis` if the value has non-zero bits beyond `num_bits`.
@@ -316,7 +339,40 @@ impl RangeCheckBitsConfig {
     ///
     /// The reconstruction constraint in the circuit provides cryptographic soundness,
     /// but this early check provides better developer experience and debugging.
-    fn decompose_value<F: PrimeField>(value: &F, num_bits: usize) -> Result<Vec<bool>, Error> {
+    ///
+    /// # ⚠️ IMPORTANT for Custom Implementations
+    ///
+    /// If you need custom bit decomposition logic, you MUST include truncation checks:
+    ///
+    /// ```ignore
+    /// // ✅ SAFE - always check for truncation
+    /// fn my_custom_decompose<F: PrimeField>(value: &F, num_bits: usize) -> Result<Vec<bool>, Error> {
+    ///     let all_bits = /* ... extract all bits ... */;
+    ///
+    ///     // CRITICAL: Check for truncation in BOTH debug and release builds
+    ///     let has_high_bits = all_bits.iter().skip(num_bits).any(|&b| b);
+    ///     if has_high_bits {
+    ///         return Err(Error::Synthesis);  // Don't silently truncate!
+    ///     }
+    ///
+    ///     Ok(all_bits[..num_bits].to_vec())
+    /// }
+    /// ```
+    ///
+    /// **Recommendation**: Use this function instead of writing your own to avoid
+    /// forgetting the truncation check!
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// use halo2_proofs::plonk::gadgets::range_check_bits::RangeCheckBitsConfig;
+    ///
+    /// // Reuse the safe decomposition logic
+    /// let value = Fp::from(255u64);
+    /// let bits = RangeCheckBitsConfig::decompose_value(&value, 8)?;
+    /// // bits = [true, true, true, true, true, true, true, true]  // LSB first
+    /// ```
+    pub fn decompose_value<F: PrimeField>(value: &F, num_bits: usize) -> Result<Vec<bool>, Error> {
         let bytes = value.to_repr();
         let mut bits = Vec::with_capacity(num_bits);
 
@@ -384,12 +440,14 @@ impl RangeCheckBitsConfig {
         value: Value<F>,
     ) -> Result<AssignedCell<F, F>, Error> {
         // SECURITY FIX (CRITICAL-4): Check that load() was called
-        // In debug mode, panic with helpful message if table not loaded
-        debug_assert!(
+        // CRITICAL: This MUST be assert!, not debug_assert!
+        // In release mode, forgetting load() would cause silent constraint failure
+        assert!(
             self.loaded.get(),
-            "load() must be called before assign()! \
+            "CRITICAL SECURITY ERROR: load() must be called before assign()! \
              The bit lookup table is not loaded yet. \
-             Call config.load(&mut layouter)? in synthesize() before assigning values."
+             Call config.load(&mut layouter)? in synthesize() before assigning values. \
+             This check runs in BOTH debug and release modes to prevent silent failures."
         );
 
         layouter.assign_region(
@@ -441,6 +499,38 @@ impl RangeCheckBitsConfig {
         )
     }
 
+    /// Assign a value and return it wrapped in `RangeChecked<F, BITS>`.
+    ///
+    /// Returns a `RangeChecked` wrapper that tracks the bit size at the type level.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// let config = RangeCheckBitsConfig::configure(meta, col, 32);
+    /// config.load(&mut layouter)?;
+    ///
+    /// let checked = config.assign_checked::<_, 32>(
+    ///     &mut layouter,
+    ///     || "large_value",
+    ///     Value::known(F::from(1_000_000_000)),
+    /// )?;
+    /// ```
+    pub fn assign_checked<F: PrimeField, const BITS: usize>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        annotation: impl Fn() -> String + Copy,
+        value: Value<F>,
+    ) -> Result<RangeChecked<F, BITS>, Error> {
+        assert_eq!(
+            BITS, self.num_bits,
+            "Type parameter BITS ({}) must match configured num_bits ({})",
+            BITS, self.num_bits
+        );
+
+        let cell = self.assign(layouter, annotation, value)?;
+        Ok(RangeChecked::new_unchecked(cell))
+    }
+
     /// Returns the maximum value that can be represented.
     ///
     /// # Panics
@@ -479,13 +569,17 @@ impl RangeCheckBitsConfig {
         // For num_bits=128: (1u128 << 128) would overflow (caught above)
         (1u128 << self.num_bits) - 1
     }
+}
 
-    /// Returns the number of constraints added per value.
-    ///
-    /// This is useful for circuit size estimation.
-    pub fn num_constraints(&self) -> usize {
-        // num_bits lookups + 1 reconstruction constraint
-        self.num_bits + 1
+// Implement RangeCheckAssignable trait to support narrowing operations
+impl<F: PrimeField> RangeCheckAssignable<F> for RangeCheckBitsConfig {
+    fn assign_checked<const BITS: usize>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        annotation: impl Fn() -> String + Copy,
+        value: Value<F>,
+    ) -> Result<RangeChecked<F, BITS>, Error> {
+        self.assign_checked(layouter, annotation, value)
     }
 }
 
@@ -670,5 +764,45 @@ mod tests {
         let expected = (1u128 << 127) - 1;
         assert_eq!(max_val, expected);
         assert_eq!(max_val, 170141183460469231731687303715884105727u128);
+    }
+
+    #[test]
+    #[should_panic(expected = "load() was already called")]
+    fn test_double_load_protection() {
+        // SECURITY FIX (MEDIUM-3): Test that double-loading is prevented
+        #[derive(Default)]
+        struct DoubleLoadCircuit;
+
+        impl Circuit<Fp> for DoubleLoadCircuit {
+            type Config = RangeCheckBitsConfig;
+            type FloorPlanner = SimpleFloorPlanner;
+
+            fn without_witnesses(&self) -> Self {
+                Self::default()
+            }
+
+            fn configure(meta: &mut ConstraintSystem<Fp>) -> Self::Config {
+                let value_col = meta.advice_column();
+                RangeCheckBitsConfig::configure(meta, value_col, 8)
+            }
+
+            fn synthesize(
+                &self,
+                config: Self::Config,
+                mut layouter: impl Layouter<Fp>,
+            ) -> Result<(), Error> {
+                // First load - OK
+                config.load(&mut layouter)?;
+
+                // Second load - should panic!
+                config.load(&mut layouter)?;
+
+                Ok(())
+            }
+        }
+
+        let circuit = DoubleLoadCircuit::default();
+        let _ = MockProver::run(9, &circuit, vec![]);
+        // Should panic before we get here
     }
 }

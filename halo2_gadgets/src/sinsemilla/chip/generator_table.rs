@@ -1,12 +1,16 @@
+use ff::PrimeFieldBits;
 use group::ff::PrimeField;
 use halo2_proofs::{
-    circuit::{Layouter, Value},
+    circuit::Layouter,
     plonk::{ConstraintSystem, Error, Expression, TableColumn},
     poly::Rotation,
 };
 
 use super::{CommitDomains, FixedPoints, HashDomains};
-use crate::sinsemilla::primitives::{self as sinsemilla, SINSEMILLA_S};
+use crate::{
+    sinsemilla::primitives::{self as sinsemilla, SINSEMILLA_S},
+    utilities::lookup_range_check::{LookupRangeCheck, PallasLookupRangeCheck},
+};
 use pasta_curves::pallas;
 
 /// Table containing independent generators S[0..2^k]
@@ -23,13 +27,14 @@ impl GeneratorTableConfig {
     /// Even though the lookup table can be used in other parts of the circuit,
     /// this specific configuration sets up Sinsemilla-specific constraints
     /// controlled by `q_sinsemilla`, and would likely not apply to other chips.
-    pub fn configure<Hash, Commit, F>(
+    pub fn configure<Hash, Commit, F, Lookup>(
         meta: &mut ConstraintSystem<pallas::Base>,
-        config: super::SinsemillaConfig<Hash, Commit, F>,
+        config: super::SinsemillaConfig<Hash, Commit, F, Lookup>,
     ) where
         Hash: HashDomains<pallas::Affine>,
         F: FixedPoints<pallas::Affine>,
         Commit: CommitDomains<pallas::Affine, F, Hash>,
+        Lookup: PallasLookupRangeCheck,
     {
         let (table_idx, table_x, table_y) = (
             config.generator_table.table_idx,
@@ -77,22 +82,15 @@ impl GeneratorTableConfig {
         });
     }
 
-    pub fn load(&self, layouter: &mut impl Layouter<pallas::Base>) -> Result<(), Error> {
-        layouter.assign_table(
-            || "generator_table",
-            |mut table| {
-                for (index, (x, y)) in SINSEMILLA_S.iter().enumerate() {
-                    table.assign_cell(
-                        || "table_idx",
-                        self.table_idx,
-                        index,
-                        || Value::known(pallas::Base::from(index as u64)),
-                    )?;
-                    table.assign_cell(|| "table_x", self.table_x, index, || Value::known(*x))?;
-                    table.assign_cell(|| "table_y", self.table_y, index, || Value::known(*y))?;
-                }
-                Ok(())
-            },
-        )
+    /// Load the generator table into the circuit.
+    pub fn load<F, const K: usize>(
+        &self,
+        lookup_config: impl LookupRangeCheck<F, K>,
+        layouter: &mut impl Layouter<pallas::Base>,
+    ) -> Result<(), Error>
+    where
+        F: PrimeFieldBits,
+    {
+        lookup_config.load(self, layouter)
     }
 }

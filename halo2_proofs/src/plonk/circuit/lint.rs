@@ -2,6 +2,39 @@
 //!
 //! This module provides compile-time (during circuit configuration) detection
 //! of potentially unsafe field element comparisons that lack proper range constraints.
+//!
+//! # ⚠️ Linter Limitations
+//!
+//! **IMPORTANT** (SERIOUS-3): The linter operates at the constraint system level
+//! and has the following limitations:
+//!
+//! ## What the Linter CAN Detect:
+//! - ✅ Missing range check constraints (no lookup or custom gate annotations)
+//! - ✅ Incompatible range sizes between compared columns
+//! - ✅ Both lookup-based and custom gate range checks
+//!
+//! ## What the Linter CANNOT Detect:
+//! - ❌ **Missing `load()` calls** - Linter cannot verify that lookup tables were
+//!   loaded in `synthesize()`. If you forget `config.load(&mut layouter)?`, the
+//!   linter will NOT warn you! (But the runtime check in debug mode will panic)
+//! - ❌ Runtime witness assignment errors
+//! - ❌ Incorrect table values
+//!
+//! ## To Avoid Missing `load()` Calls:
+//! 1. Always call `load()` immediately after entering `synthesize()`:
+//!    ```ignore
+//!    fn synthesize(&self, config: Self::Config, mut layouter: impl Layouter<F>) -> Result<(), Error> {
+//!        // ALWAYS load tables first!
+//!        config.load(&mut layouter)?;
+//!
+//!        // Then assign values
+//!        config.assign(&mut layouter, || "val", value)?;
+//!    }
+//!    ```
+//! 2. In debug builds, `assign()` will panic if `load()` wasn't called (CRITICAL-4 fix)
+//! 3. Run your circuit with debug assertions enabled during development
+//!
+//! **SECURITY FIX (SERIOUS-3)**: Documentation enhanced to clarify linter limitations.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +57,17 @@ pub struct ComparisonLintWarning {
     pub issue: LintIssue,
 }
 
+/// Severity level of a lint issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WarningSeverity {
+    /// Informational - may be intentional (e.g., 1-bit difference)
+    Info,
+    /// Warning - suspicious but not necessarily wrong
+    Warning,
+    /// Error - highly likely to be a security issue
+    Error,
+}
+
 /// The specific issue detected by the linter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LintIssue {
@@ -35,6 +79,8 @@ pub enum LintIssue {
         columns_with_sizes: Vec<(Column<Any>, Option<usize>)>,
         /// Explanation of why they're incompatible
         reason: String,
+        /// Severity of this incompatibility
+        severity: WarningSeverity,
     },
 }
 
@@ -69,8 +115,8 @@ impl std::fmt::Display for ComparisonLintWarning {
                     }
                 }
             }
-            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason } => {
-                write!(f, "\n  Incompatible range sizes detected: {}", reason)?;
+            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason, severity } => {
+                write!(f, "\n  [{:?}] Incompatible range sizes detected: {}", severity, reason)?;
                 write!(f, "\n  Columns involved:")?;
                 for (col, size) in columns_with_sizes {
                     write!(f, "\n    {:?} -> ", col)?;
@@ -181,15 +227,19 @@ impl<F: Field> ConstraintSystem<F> {
 
     /// Collect range size information for each column.
     ///
-    /// This analyzes lookup tables to determine the bit size of range checks.
-    /// Returns a map from Column<Advice> to the estimated bit size (or 0 for unknown).
+    /// This analyzes both lookup tables AND custom gate annotations to determine
+    /// the bit size of range checks. Returns a map from Column<Advice> to the
+    /// estimated bit size (or 0 for unknown).
     ///
-    /// Heuristic: We estimate table size by looking at the table column paired
-    /// with each advice column in lookup constraints. A size of 0 means
-    /// "range-checked but size unknown".
+    /// Detection methods:
+    /// 1. Lookup-based range checks (via table_metadata)
+    /// 2. Custom gate range checks (via column_range_metadata annotations)
+    ///
+    /// A size of 0 means "range-checked but size unknown".
     fn collect_column_range_sizes(&self) -> HashMap<Column<Advice>, usize> {
         let mut column_sizes: HashMap<Column<Advice>, Vec<usize>> = HashMap::new();
 
+        // Method 1: Detect lookup-based range checks
         for lookup in &self.lookups {
             // For each lookup, pair input expressions with table expressions
             for (input_expr, table_expr) in lookup.input_expressions.iter()
@@ -210,6 +260,14 @@ impl<F: Field> ConstraintSystem<F> {
                         .push(table_size_bits);
                 }
             }
+        }
+
+        // Method 2: Detect custom gate range checks (bit decomposition, etc.)
+        // This allows gadgets to annotate their columns as range-checked
+        for (col, num_bits) in &self.column_range_metadata {
+            column_sizes.entry(*col)
+                .or_insert_with(Vec::new)
+                .push(*num_bits);
         }
 
         // Take the minimum size for each column (most restrictive)
@@ -284,9 +342,81 @@ fn extract_fixed_column<F: Field>(expr: &Expression<F>) -> Option<usize> {
     }
 }
 
+/// Estimate the cost (table rows, constraints) for a range check of given bit size.
+///
+/// **IMPROVEMENT-5**: This provides cost estimation for linter warnings.
+///
+/// # Returns
+///
+/// (table_rows, constraints) tuple:
+/// - For small ranges (≤16 bits): Uses lookup table
+/// - For large ranges (>16 bits): Uses bit decomposition
+///
+/// # Examples
+///
+/// - 8 bits: (256 rows, 1 constraint) - Lookup
+/// - 16 bits: (65,536 rows, 1 constraint) - Lookup
+/// - 32 bits: (2 rows, 33 constraints) - Bit decomposition
+/// - 64 bits: (2 rows, 65 constraints) - Bit decomposition
+fn estimate_range_check_cost(num_bits: usize) -> (usize, usize) {
+    // Use the same threshold as RangeCheckConfig::DEFAULT_THRESHOLD
+    const THRESHOLD: usize = 16;
+
+    if num_bits <= THRESHOLD {
+        // Lookup-based: 2^num_bits rows, 1 lookup constraint
+        let table_rows = 1usize << num_bits;
+        (table_rows, 1)
+    } else {
+        // Bit decomposition: 2-row bit table, num_bits lookups + 1 reconstruction
+        (2, num_bits + 1)
+    }
+}
+
+/// Format a cost estimate as a human-readable string.
+///
+/// **IMPROVEMENT-5**: Helper to format cost information for warnings.
+fn format_cost(table_rows: usize, constraints: usize) -> String {
+    if table_rows > 1000 {
+        // Use compact notation for large table sizes
+        if table_rows >= 1_000_000 {
+            format!("{}M table rows, {} constraint{}",
+                table_rows / 1_000_000,
+                constraints,
+                if constraints == 1 { "" } else { "s" }
+            )
+        } else if table_rows >= 1000 {
+            format!("{}K table rows, {} constraint{}",
+                table_rows / 1000,
+                constraints,
+                if constraints == 1 { "" } else { "s" }
+            )
+        } else {
+            format!("{} table rows, {} constraint{}",
+                table_rows,
+                constraints,
+                if constraints == 1 { "" } else { "s" }
+            )
+        }
+    } else {
+        format!("{} table rows, {} constraint{}",
+            table_rows,
+            constraints,
+            if constraints == 1 { "" } else { "s" }
+        )
+    }
+}
+
 /// Check if the range sizes of compared columns are compatible.
 ///
 /// Returns Some(LintIssue) if incompatible, None if compatible or unknown.
+///
+/// Severity levels:
+/// - 0 bits difference: OK (returns None)
+/// - 1 bit difference: Info (may be intentional, e.g., signed vs unsigned)
+/// - 2-7 bits difference: Warning (suspicious)
+/// - 8+ bits difference: Error (likely a bug)
+///
+/// **IMPROVEMENT-5**: Now includes cost estimation in warning messages.
 fn check_range_size_compatibility(
     left_columns: &HashSet<Column<Advice>>,
     right_columns: &HashSet<Column<Advice>>,
@@ -319,9 +449,12 @@ fn check_range_size_compatibility(
     let left_max = left_known_sizes.iter().max().copied().unwrap();
     let right_max = right_known_sizes.iter().max().copied().unwrap();
 
-    // Check for incompatibility: sizes differ by more than 1 bit
-    // (1 bit difference might be intentional, but more is suspicious)
-    if left_max != right_max && (left_max.abs_diff(right_max) > 1) {
+    // Calculate difference in bits
+    let diff = left_max.abs_diff(right_max);
+
+    // Check for any incompatibility
+    // IMPORTANT: We now warn about ALL differences, including 1-bit differences
+    if diff > 0 {
         let mut columns_with_sizes: Vec<(Column<Any>, Option<usize>)> = Vec::new();
 
         for (col, size) in left_sizes {
@@ -333,14 +466,30 @@ fn check_range_size_compatibility(
             columns_with_sizes.push((col.into(), display_size));
         }
 
+        // Determine severity based on difference magnitude
+        let severity = match diff {
+            1 => WarningSeverity::Info,      // 1 bit - may be intentional
+            2..=7 => WarningSeverity::Warning, // 2-7 bits - suspicious
+            _ => WarningSeverity::Error,     // 8+ bits - likely error
+        };
+
+        // IMPROVEMENT-5: Add cost estimation to the warning message
+        let (left_rows, left_constraints) = estimate_range_check_cost(left_max);
+        let (right_rows, right_constraints) = estimate_range_check_cost(right_max);
+        let left_cost = format_cost(left_rows, left_constraints);
+        let right_cost = format_cost(right_rows, right_constraints);
+
         Some(LintIssue::IncompatibleRangeSizes {
             columns_with_sizes,
             reason: format!(
-                "Left side has {} bit range, right side has {} bit range (difference: {} bits)",
+                "Left side has {} bit range ({}), right side has {} bit range ({}) (difference: {} bits)",
                 left_max,
+                left_cost,
                 right_max,
-                left_max.abs_diff(right_max)
+                right_cost,
+                diff
             ),
+            severity,
         })
     } else {
         None
@@ -590,10 +739,12 @@ mod tests {
         assert_eq!(warnings[0].gate_name, "incompatible_comparison");
 
         match &warnings[0].issue {
-            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason } => {
+            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason, severity } => {
                 assert_eq!(columns_with_sizes.len(), 2);
                 assert!(reason.contains("8 bit"));
                 assert!(reason.contains("32 bit"));
+                assert!(reason.contains("24 bits")); // Difference
+                assert_eq!(*severity, WarningSeverity::Error); // 24 bits = Error
             }
             _ => panic!("Expected IncompatibleRangeSizes issue"),
         }
@@ -674,8 +825,9 @@ mod tests {
 
         assert_eq!(warnings.len(), 1);
         match &warnings[0].issue {
-            LintIssue::IncompatibleRangeSizes { reason, .. } => {
+            LintIssue::IncompatibleRangeSizes { reason, severity, .. } => {
                 assert!(reason.contains("56 bits")); // 64 - 8 = 56 bit difference
+                assert_eq!(*severity, WarningSeverity::Error); // 56 bits = Error
             }
             _ => panic!("Expected IncompatibleRangeSizes issue"),
         }
@@ -706,12 +858,246 @@ mod tests {
         // Should detect the incompatible range size issue (8 vs 16 = 8 bit difference)
         assert_eq!(warnings.len(), 1);
         match &warnings[0].issue {
-            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason } => {
+            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason, severity } => {
                 assert_eq!(columns_with_sizes.len(), 2);
                 assert!(reason.contains("8 bit"));
                 assert!(reason.contains("16 bit"));
+                assert!(reason.contains("8 bits")); // Difference
+                assert_eq!(*severity, WarningSeverity::Error); // 8 bits = Error
             }
             _ => panic!("Expected IncompatibleRangeSizes issue, got {:?}", warnings[0].issue),
+        }
+    }
+
+    #[test]
+    fn test_lint_detects_custom_gate_range_checks() {
+        use crate::plonk::gadgets::range_check_bits::RangeCheckBitsConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // Use bit decomposition range check (custom gate, not lookup)
+        let _range_32bit = RangeCheckBitsConfig::configure(&mut cs, a, 32);
+
+        // Column 'b' is NOT range-checked
+        // Create a comparison - should warn about 'b' missing range check
+        cs.create_gate("custom_gate_comparison", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+
+            vec![a.less_than(b)]
+        });
+
+        let warnings = cs.lint_comparisons();
+
+        // Should detect that 'b' lacks range check
+        assert_eq!(warnings.len(), 1);
+        match &warnings[0].issue {
+            LintIssue::MissingRangeChecks(columns) => {
+                assert_eq!(columns.len(), 1);
+                assert!(columns.contains(&b.into()));
+            }
+            _ => panic!("Expected MissingRangeChecks issue, got {:?}", warnings[0].issue),
+        }
+    }
+
+    #[test]
+    fn test_lint_allows_custom_gate_range_checks() {
+        use crate::plonk::gadgets::range_check_bits::RangeCheckBitsConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // Both columns use bit decomposition range checks (custom gates)
+        let _range_a = RangeCheckBitsConfig::configure(&mut cs, a, 32);
+        let _range_b = RangeCheckBitsConfig::configure(&mut cs, b, 32);
+
+        // Create a comparison - should be safe since both are range-checked
+        cs.create_gate("safe_custom_comparison", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+
+            vec![a.less_than(b)]
+        });
+
+        let warnings = cs.lint_comparisons();
+
+        // Should have no warnings since both columns are range-checked via custom gates
+        assert_eq!(warnings.len(), 0);
+    }
+
+    #[test]
+    fn test_lint_detects_mixed_range_check_types() {
+        use crate::plonk::gadgets::range_check_bits::RangeCheckBitsConfig;
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 'a' uses lookup-based range check (8 bits)
+        let _range_lookup = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+
+        // 'b' uses custom gate range check (32 bits)
+        let _range_custom = RangeCheckBitsConfig::configure(&mut cs, b, 32);
+
+        // Create a comparison - should detect incompatible sizes
+        cs.create_gate("mixed_comparison", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+
+            vec![a.less_than(b)]
+        });
+
+        let warnings = cs.lint_comparisons();
+
+        // Should detect incompatible range sizes (8 vs 32 = 24 bit difference)
+        assert_eq!(warnings.len(), 1);
+        match &warnings[0].issue {
+            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason, severity } => {
+                assert_eq!(columns_with_sizes.len(), 2);
+                assert!(reason.contains("8 bit"));
+                assert!(reason.contains("32 bit"));
+                assert!(reason.contains("24 bits")); // Difference
+                assert_eq!(*severity, WarningSeverity::Error); // 24 bits = Error
+            }
+            _ => panic!("Expected IncompatibleRangeSizes issue, got {:?}", warnings[0].issue),
+        }
+    }
+
+    #[test]
+    fn test_lint_detects_one_bit_difference_as_info() {
+        // Regression test for Problem 5: 1-bit differences should now be detected
+        // Previously ignored, but now reported as Info severity
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 9 bits = 1 bit difference
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_9bit = RangeCheckLookupConfig::configure(&mut cs, b, 9);
+
+        cs.create_gate("one_bit_diff", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+
+            vec![a.less_than(b)]
+        });
+
+        let warnings = cs.lint_comparisons();
+
+        // Should now detect 1-bit difference as Info
+        assert_eq!(warnings.len(), 1);
+        match &warnings[0].issue {
+            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason, severity } => {
+                assert_eq!(columns_with_sizes.len(), 2);
+                assert!(reason.contains("8 bit"));
+                assert!(reason.contains("9 bit"));
+                assert!(reason.contains("1 bits")); // Difference
+                assert_eq!(*severity, WarningSeverity::Info); // 1 bit = Info
+            }
+            _ => panic!("Expected IncompatibleRangeSizes issue, got {:?}", warnings[0].issue),
+        }
+    }
+
+    #[test]
+    fn test_lint_detects_small_difference_as_warning() {
+        // Test that 2-7 bit differences are flagged as Warning severity
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 12 bits = 4 bit difference (in Warning range)
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_12bit = RangeCheckLookupConfig::configure(&mut cs, b, 12);
+
+        cs.create_gate("small_diff", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+
+            vec![a.less_than(b)]
+        });
+
+        let warnings = cs.lint_comparisons();
+
+        assert_eq!(warnings.len(), 1);
+        match &warnings[0].issue {
+            LintIssue::IncompatibleRangeSizes { columns_with_sizes, reason, severity } => {
+                assert_eq!(columns_with_sizes.len(), 2);
+                assert!(reason.contains("8 bit"));
+                assert!(reason.contains("12 bit"));
+                assert!(reason.contains("4 bits")); // Difference
+                assert_eq!(*severity, WarningSeverity::Warning); // 4 bits = Warning
+            }
+            _ => panic!("Expected IncompatibleRangeSizes issue, got {:?}", warnings[0].issue),
+        }
+    }
+
+    #[test]
+    fn test_lint_severity_boundary_7_bits() {
+        // Test boundary: 7 bits should be Warning (not Error)
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 15 bits = 7 bit difference (last value in Warning range)
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_15bit = RangeCheckLookupConfig::configure(&mut cs, b, 15);
+
+        cs.create_gate("boundary_7", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+
+            vec![a.less_than(b)]
+        });
+
+        let warnings = cs.lint_comparisons();
+
+        assert_eq!(warnings.len(), 1);
+        match &warnings[0].issue {
+            LintIssue::IncompatibleRangeSizes { severity, .. } => {
+                assert_eq!(*severity, WarningSeverity::Warning); // 7 bits = Warning
+            }
+            _ => panic!("Expected IncompatibleRangeSizes issue"),
+        }
+    }
+
+    #[test]
+    fn test_lint_severity_boundary_8_bits() {
+        // Test boundary: 8 bits should be Error (not Warning)
+        use crate::plonk::gadgets::range_check_lookup::RangeCheckLookupConfig;
+
+        let mut cs = ConstraintSystem::<Fp>::default();
+        let a = cs.advice_column();
+        let b = cs.advice_column();
+
+        // 8 bits vs 16 bits = 8 bit difference (first value in Error range)
+        let _range_8bit = RangeCheckLookupConfig::configure(&mut cs, a, 8);
+        let _range_16bit = RangeCheckLookupConfig::configure(&mut cs, b, 16);
+
+        cs.create_gate("boundary_8", |meta| {
+            let a = meta.query_advice(a, Rotation::cur());
+            let b = meta.query_advice(b, Rotation::cur());
+
+            vec![a.less_than(b)]
+        });
+
+        let warnings = cs.lint_comparisons();
+
+        assert_eq!(warnings.len(), 1);
+        match &warnings[0].issue {
+            LintIssue::IncompatibleRangeSizes { severity, .. } => {
+                assert_eq!(*severity, WarningSeverity::Error); // 8 bits = Error
+            }
+            _ => panic!("Expected IncompatibleRangeSizes issue"),
         }
     }
 }

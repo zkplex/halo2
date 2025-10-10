@@ -1240,6 +1240,12 @@ pub struct ConstraintSystem<F: Field> {
     // Metadata about lookup table columns, mapping table column to range size in bits.
     // This is used by the linter to detect incompatible range sizes.
     pub(crate) table_metadata: std::collections::HashMap<TableColumn, usize>,
+
+    // Metadata about advice columns with custom range checks (non-lookup-based).
+    // Maps advice columns to their range size in bits. This allows gadgets using
+    // custom gates (bit decomposition, running sum, etc.) to annotate that they
+    // perform range checks, which the linter can then detect.
+    pub(crate) column_range_metadata: std::collections::HashMap<Column<Advice>, usize>,
 }
 
 /// Represents the minimal parameters that determine a `ConstraintSystem`.
@@ -1288,6 +1294,7 @@ impl<F: Field> Default for ConstraintSystem<F> {
             constants: vec![],
             minimum_degree: None,
             table_metadata: std::collections::HashMap::new(),
+            column_range_metadata: std::collections::HashMap::new(),
         }
     }
 }
@@ -1664,6 +1671,35 @@ impl<F: Field> ConstraintSystem<F> {
     /// ```
     pub fn annotate_lookup_table_size(&mut self, table: TableColumn, num_bits: usize) {
         self.table_metadata.insert(table, num_bits);
+    }
+
+    /// Annotate an advice column as being range-checked by a custom gate.
+    ///
+    /// This metadata is used by the linter to detect range checks that are
+    /// implemented via custom gates (like bit decomposition) rather than lookup tables.
+    /// Gadgets using non-lookup range checks should call this method to allow
+    /// the linter to properly detect all range constraints.
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // In a custom range check gadget using bit decomposition:
+    /// let value_col = meta.advice_column();
+    ///
+    /// // ... create custom gates for bit decomposition ...
+    ///
+    /// // Annotate that this column is range-checked to 32 bits
+    /// meta.annotate_column_range_check(value_col, 32);
+    /// ```
+    ///
+    /// # Use Cases
+    ///
+    /// - Bit decomposition range checks
+    /// - Running sum decomposition
+    /// - Custom range check gates
+    /// - Any non-lookup-based range constraint
+    pub fn annotate_column_range_check(&mut self, column: Column<Advice>, num_bits: usize) {
+        self.column_range_metadata.insert(column, num_bits);
     }
 
     /// Allocate a new fixed column

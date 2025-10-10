@@ -62,6 +62,12 @@ impl BitDecompositionConfig {
     ///
     /// * `num_bits` - Number of bits (determines range [0, 2^num_bits))
     ///
+    /// # Safety Considerations
+    ///
+    /// When using this with a specific field F, ensure that `num_bits < F::NUM_BITS`
+    /// to prevent modular wrap-around. The actual constraint-creating gadgets
+    /// (like `RangeCheckBitsConfig`) enforce this check.
+    ///
     /// # Example
     ///
     /// ```ignore
@@ -78,7 +84,20 @@ impl BitDecompositionConfig {
     /// Decomposes a value into bits for verification.
     ///
     /// Returns a vector of bits (least significant first).
+    ///
+    /// # Panics (debug mode only)
+    ///
+    /// Panics in debug builds if num_bits >= F::NUM_BITS to catch potential
+    /// modular wrap-around issues early.
     pub fn decompose_value<F: PrimeField>(&self, value: F) -> Vec<bool> {
+        debug_assert!(
+            self.num_bits < F::NUM_BITS as usize,
+            "Decomposition num_bits ({}) must be less than field modulus bits ({}) \
+             to prevent wrap-around",
+            self.num_bits,
+            F::NUM_BITS
+        );
+
         let bytes = value.to_repr();
         let mut bits = Vec::with_capacity(self.num_bits);
 
@@ -100,8 +119,22 @@ impl BitDecompositionConfig {
     /// Reconstructs a value from its bit decomposition.
     ///
     /// Used to verify that decomposition is correct.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bits.len() != num_bits`.
+    ///
+    /// In debug mode, also panics if num_bits >= F::NUM_BITS.
     pub fn reconstruct_value<F: PrimeField>(&self, bits: &[bool]) -> F {
         assert_eq!(bits.len(), self.num_bits);
+
+        debug_assert!(
+            self.num_bits < F::NUM_BITS as usize,
+            "Reconstruction num_bits ({}) must be less than field modulus bits ({}) \
+             to prevent wrap-around",
+            self.num_bits,
+            F::NUM_BITS
+        );
 
         let mut result = F::ZERO;
         let mut power_of_two = F::ONE;

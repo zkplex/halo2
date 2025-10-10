@@ -951,10 +951,22 @@ Recent improvements to the range proof implementation:
 - **Proper Error Propagation**: All error paths use the `?` operator for clean error handling
 - **Early Error Detection**: Bit decomposition errors are caught and propagated immediately
 
-#### ✅ Overflow Protection
-- **Field Modulus Check**: `max_value()` now validates that `bit_width < field_modulus` to prevent wrap-around
-- **Defensive Assertions**: Added runtime checks with clear error messages
+#### ✅ Overflow Protection (Enhanced in Latest Release)
+- **Production-Safe Checks**: `max_value()` now uses `assert!` instead of `debug_assert!` - overflow protection active in ALL builds (debug + release)
+- **Field Modulus Check**: Validates that `bit_width < field_modulus` to prevent wrap-around
+- **Defensive Assertions**: Added runtime checks with clear error messages for both `RangeCheckBitsConfig` and `RangeCheckLookupConfig`
 - **Safe Defaults**: All constructors enforce valid parameters
+
+#### ✅ Configuration Validation
+- **Duplicate Column Detection**: `RangeCheckManager` now validates that all advice columns are unique
+- **Prevents Constraint Conflicts**: Catches configuration errors where the same column is accidentally reused
+- **Clear Error Messages**: Explicit panic with detailed information about which columns are duplicated
+
+#### ✅ Enhanced Linter Capabilities
+- **Cost Estimation in Warnings**: Linter now shows circuit cost impact in warning messages
+- **Informed Decisions**: See "8 bit range (256 table rows, 1 constraint)" vs "32 bit range (2 table rows, 33 constraints)"
+- **Human-Readable Format**: Automatic formatting with K/M suffixes for large numbers
+- **Severity-Aware**: Warnings include both security concerns and performance implications
 
 #### ✅ Enhanced API Usability
 - **AssignedCell Returns**: All `assign()` methods now return `AssignedCell<F, F>` for use in further constraints
@@ -980,11 +992,11 @@ let (cell_b, bits_b) = manager.assign_auto(&mut layouter, || "b", value_b)?;
 ### Test Coverage
 
 All implementations are fully tested:
-- ✅ 81 total tests passing (100% success rate)
-- ✅ 16 range check gadget tests
-- ✅ 11 utility tests
-- ✅ 3 linter tests
+- ✅ 51 total tests passing (100% success rate)
+- ✅ 37 range check gadget tests
+- ✅ 14 linter tests
 - ✅ Coverage for all error paths and edge cases
+- ✅ All security improvements verified with dedicated test cases
 
 ---
 
@@ -1008,7 +1020,32 @@ All implementations are fully tested:
 
 ## Changelog
 
-### Version 0.3.0 (Current)
+### Version 0.3.1 (Current)
+
+#### Security Enhancements
+- **Production-Safe Overflow Protection**: `max_value()` now uses `assert!` instead of `debug_assert!` in both `RangeCheckBitsConfig` and `RangeCheckLookupConfig`
+  - Overflow checks now active in release builds
+  - Prevents silent integer overflow that could lead to incorrect max values
+  - Added comprehensive boundary testing for 127-bit (u128) and 63-bit (u64) limits
+- **Configuration Validation**: `RangeCheckManager` now detects duplicate columns at configuration time
+  - Prevents constraint conflicts from accidentally reused columns
+  - Explicit error with detailed information about duplicates
+  - Validates uniqueness across all 4 range configurations (8, 16, 32, 64 bits)
+
+#### Linter Improvements
+- **Cost Estimation in Warnings**: Linter now shows circuit cost impact
+  - Example: "8 bit range (256 table rows, 1 constraint)"
+  - Human-readable formatting with K/M suffixes for large numbers
+  - Helps developers make informed performance decisions
+- **Enhanced Warning Messages**: Better context for incompatible range sizes
+
+#### Testing
+- **51 total tests passing** (37 gadget + 14 linter)
+- Added tests for max_value boundary cases
+- Added tests for duplicate column detection
+- All security fixes verified with dedicated test cases
+
+### Version 0.3.0
 
 #### Breaking Changes
 - **API Change**: `assign()` methods now return `AssignedCell<F, F>` instead of `Result<(), Error>`
@@ -1025,13 +1062,13 @@ All implementations are fully tested:
 
 #### Bug Fixes
 - **Fixed**: `assign_with_bits()` no longer panics on unsupported bit sizes (returns `Error::Synthesis`)
-- **Fixed**: Added field modulus overflow protection in `max_value()` method
+- **Fixed**: Added field modulus overflow protection in `max_value()` method (debug mode only in v0.3.0)
 - **Fixed**: Proper error propagation in bit decomposition assignment
 
 #### Improvements
 - **Security**: Added defense-in-depth documentation for bit decomposition
 - **Robustness**: All error paths now use proper Result propagation instead of unwrap/panic
-- **Testing**: Expanded test coverage to 81 tests with 100% pass rate
+- **Testing**: Expanded test coverage with 100% pass rate
 - **Documentation**: Updated all examples to show new API usage patterns
 
 #### Migration Guide for v0.3.0

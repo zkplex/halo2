@@ -3,7 +3,7 @@
 Complete reference for all public APIs in the range check gadget system.
 
 **Quick Links:**
-- [Quick Start](QUICKSTART.md) - Get started in 5 minutes
+- [Quick Start](RANGE_CHECK_QUICKSTART.md) - Get started in 5 minutes
 - [Complete Guide](RANGE_CHECK_OVERVIEW.md) - In-depth documentation
 - [Changelog](CHANGELOG.md) - Version history
 
@@ -13,11 +13,13 @@ Complete reference for all public APIs in the range check gadget system.
 
 ```rust
 halo2_proofs::plonk::gadgets
-├── range_check_manager::RangeCheckManager    // Auto-selecting multi-range manager
-├── range_check_auto::RangeCheckConfig        // Auto-selecting single range
-├── range_check_lookup::RangeCheckLookupConfig // Lookup table (≤2^16)
-├── range_check_bits::RangeCheckBitsConfig     // Bit decomposition (>2^16)
-└── range_checked::RangeChecked<F, BITS>       // Type-safe wrapper
+├── range_check_manager::RangeCheckManager      // Auto-selecting multi-range manager
+├── range_check_auto::RangeCheckConfig          // Auto-selecting single range
+├── range_check_lookup::RangeCheckLookupConfig  // Lookup table (≤2^16)
+├── range_check_bits::RangeCheckBitsConfig      // Bit decomposition (>2^16)
+├── range_checked::RangeChecked<F, BITS>        // Type-safe wrapper
+├── range_check_strategy::RangeCheckStrategy    // Strategy selection (v0.4.0)
+└── comparison::{ComparisonConfig, ComparisonChip} // Comparison gadgets (v0.4.0)
 ```
 
 ---
@@ -26,7 +28,7 @@ halo2_proofs::plonk::gadgets
 
 **Path:** `halo2_proofs::plonk::gadgets::range_check_manager::RangeCheckManager`
 
-Automatically manages multiple range checks (8, 16, 32, 64 bits) and selects the optimal one for each value.
+Manages four pre-configured range checks (8, 16, 32, 64 bits) and automatically selects the optimal one for each value during assignment. The threshold parameter controls whether each range uses lookup tables or bit decomposition.
 
 ### Configuration
 
@@ -34,11 +36,36 @@ Automatically manages multiple range checks (8, 16, 32, 64 bits) and selects the
 pub fn configure<F: PrimeField>(meta: &mut ConstraintSystem<F>) -> Self
 ```
 
-Creates manager with all standard ranges (8, 16, 32, 64 bits).
+Creates manager with all standard ranges (8, 16, 32, 64 bits) using default threshold (16 bits).
 
 **Example:**
 ```rust
 let manager = RangeCheckManager::configure(meta);
+```
+
+#### `configure_with_threshold` - Custom Threshold (v0.4.0)
+
+```rust
+pub fn configure_with_threshold<F: PrimeField>(
+    meta: &mut ConstraintSystem<F>,
+    threshold: usize,
+) -> Self
+```
+
+Creates manager with custom threshold for lookup vs bit decomposition decision.
+
+**Threshold values:**
+- `0` = Always use bit decomposition (smallest proofs)
+- `16` = Balanced (default)
+- `20` = Prefer lookup tables (fastest proving)
+
+**Example:**
+```rust
+// For blockchain (minimal proof size)
+let manager = RangeCheckManager::configure_with_threshold(meta, 0);
+
+// For speed (faster proving)
+let manager = RangeCheckManager::configure_with_threshold(meta, 20);
 ```
 
 ### Table Loading
@@ -47,11 +74,38 @@ let manager = RangeCheckManager::configure(meta);
 pub fn load<F: PrimeField>(&self, layouter: &mut impl Layouter<F>) -> Result<(), Error>
 ```
 
-Loads all lookup tables. **Must be called once before `assign()`**.
+Loads all lookup tables (8, 16, 32, 64-bit). **Must be called once before `assign()`**.
 
 **Example:**
 ```rust
 manager.load(&mut layouter)?;
+```
+
+#### `load_up_to` - Selective Loading (v0.4.0)
+
+```rust
+pub fn load_up_to<F: PrimeField>(
+    &self,
+    layouter: &mut impl Layouter<F>,
+    max_bits: usize,
+) -> Result<(), Error>
+```
+
+Loads only tables up to specified bit size. **Optimization** for circuits with known maximum value size.
+
+**Performance Impact:**
+
+| max_bits | Tables Loaded | Total Rows | k_min |
+|----------|---------------|------------|-------|
+| 8        | 8-bit         | 256        | 8     |
+| 16       | 8, 16-bit     | 65,792     | 17    |
+| 32       | 8, 16, 32-bit | 65,794     | 17    |
+| 64       | All 4         | 65,796     | 17    |
+
+**Example:**
+```rust
+// Circuit only uses 8-bit values - huge savings!
+manager.load_up_to(&mut layouter, 8)?;  // k=8 instead of k=17
 ```
 
 ### Assignment Methods
@@ -405,6 +459,228 @@ fn assign_checked<const BITS: usize>(
 
 ---
 
+## 7. RangeCheckStrategy (v0.4.0)
+
+**Path:** `halo2_proofs::plonk::gadgets::range_check_strategy::RangeCheckStrategy`
+
+Strategy enum for choosing between lookup tables and bit decomposition based on application requirements.
+
+### Variants
+
+```rust
+pub enum RangeCheckStrategy {
+    AutoOptimal,   // Balanced (lookup ≤16 bits)
+    PreferLookup,  // Fast proving (lookup ≤20 bits)
+    PreferBits,    // Small proofs (always bits)
+    ForceLookup,   // Always lookup (panics >20 bits)
+    ForceBits,     // Always bits (minimal proof size)
+}
+```
+
+### Methods
+
+```rust
+pub fn threshold(&self) -> usize
+pub fn allows_bits_fallback(&self) -> bool
+pub fn description(&self) -> &'static str
+pub fn from_str(s: &str) -> Result<Self, String>
+```
+
+### Usage
+
+```rust
+use halo2_proofs::plonk::gadgets::range_check_strategy::RangeCheckStrategy;
+
+// For blockchain (minimal proof size)
+let strategy = RangeCheckStrategy::PreferBits;
+let threshold = strategy.threshold();  // 0
+let manager = RangeCheckManager::configure_with_threshold(meta, threshold);
+
+// For speed-critical applications
+let strategy = RangeCheckStrategy::PreferLookup;
+let threshold = strategy.threshold();  // 20
+
+// From CLI argument
+let strategy = RangeCheckStrategy::from_str("small")?;  // PreferBits
+```
+
+**Performance Comparison:**
+
+| Strategy | Proof Size | Prover Time | Use Case |
+|----------|-----------|-------------|----------|
+| AutoOptimal | Medium | Medium | Balanced (default) |
+| PreferLookup | Large | Fast | Speed-critical apps |
+| PreferBits | Small | Slow | Blockchain/on-chain |
+| ForceLookup | Largest | Fastest | Small ranges only |
+| ForceBits | Smallest | Slowest | Minimal proof size |
+
+---
+
+## 8. Comparison Gadgets (v0.4.0)
+
+**Path:** `halo2_proofs::plonk::gadgets::comparison::{ComparisonConfig, ComparisonChip}`
+
+Zero-knowledge comparison operations using range checks and is_zero gadget.
+
+### ComparisonConfig
+
+```rust
+pub struct ComparisonConfig {
+    pub advice: [Column<Advice>; 3],
+    pub s_is_zero: Selector,
+    pub range_check: RangeCheckManager,
+}
+```
+
+#### Configuration
+
+```rust
+pub fn configure<F: PrimeField>(
+    meta: &mut ConstraintSystem<F>,
+    range_check: RangeCheckManager,
+) -> Self
+```
+
+**Example:**
+```rust
+let range_check = RangeCheckManager::configure(meta);
+let comparison = ComparisonConfig::configure(meta, range_check);
+```
+
+### ComparisonChip
+
+```rust
+pub struct ComparisonChip {
+    config: ComparisonConfig,
+}
+```
+
+#### Methods
+
+##### `is_zero` - Zero Check
+
+```rust
+pub fn is_zero<F: PrimeField>(
+    &self,
+    layouter: impl Layouter<F>,
+    value: &AssignedCell<F, F>,
+) -> Result<AssignedCell<F, F>, Error>
+```
+
+Returns 1 if value == 0, otherwise 0.
+
+##### `is_equal` - Equality Check
+
+```rust
+pub fn is_equal<F: PrimeField>(
+    &self,
+    layouter: impl Layouter<F>,
+    a: &AssignedCell<F, F>,
+    b: &AssignedCell<F, F>,
+) -> Result<AssignedCell<F, F>, Error>
+```
+
+Returns 1 if a == b, otherwise 0.
+
+##### `is_not_equal` - Inequality Check
+
+```rust
+pub fn is_not_equal<F: PrimeField>(
+    &self,
+    layouter: impl Layouter<F>,
+    a: &AssignedCell<F, F>,
+    b: &AssignedCell<F, F>,
+) -> Result<AssignedCell<F, F>, Error>
+```
+
+Returns 1 if a != b, otherwise 0.
+
+##### `is_greater` - Greater Than Check
+
+```rust
+pub fn is_greater<F: PrimeField>(
+    &self,
+    layouter: impl Layouter<F>,
+    a: &AssignedCell<F, F>,
+    b: &AssignedCell<F, F>,
+    bits: usize,
+) -> Result<AssignedCell<F, F>, Error>
+```
+
+Returns 1 if a > b, otherwise 0. **Both values must be in [0, 2^bits).**
+
+##### `is_greater_or_equal` - Greater or Equal Check
+
+```rust
+pub fn is_greater_or_equal<F: PrimeField>(
+    &self,
+    layouter: impl Layouter<F>,
+    a: &AssignedCell<F, F>,
+    b: &AssignedCell<F, F>,
+    bits: usize,
+) -> Result<AssignedCell<F, F>, Error>
+```
+
+Returns 1 if a >= b, otherwise 0.
+
+##### `is_less` - Less Than Check
+
+```rust
+pub fn is_less<F: PrimeField>(
+    &self,
+    layouter: impl Layouter<F>,
+    a: &AssignedCell<F, F>,
+    b: &AssignedCell<F, F>,
+    bits: usize,
+) -> Result<AssignedCell<F, F>, Error>
+```
+
+Returns 1 if a < b, otherwise 0. (Internally swaps and calls `is_greater`)
+
+##### `is_less_or_equal` - Less or Equal Check
+
+```rust
+pub fn is_less_or_equal<F: PrimeField>(
+    &self,
+    layouter: impl Layouter<F>,
+    a: &AssignedCell<F, F>,
+    b: &AssignedCell<F, F>,
+    bits: usize,
+) -> Result<AssignedCell<F, F>, Error>
+```
+
+Returns 1 if a <= b, otherwise 0.
+
+### Complete Example
+
+```rust
+use halo2_proofs::plonk::gadgets::{
+    comparison::{ComparisonConfig, ComparisonChip},
+    range_check_manager::RangeCheckManager,
+};
+
+// Configure
+let range_check = RangeCheckManager::configure(meta);
+let comparison = ComparisonConfig::configure(meta, range_check.clone());
+
+// In synthesize
+config.range_check.load(&mut layouter)?;
+
+let chip = ComparisonChip::new(config.comparison);
+
+// Assign values (must be range-checked first)
+let a = /* assign value a */;
+let b = /* assign value b */;
+
+// Compare
+let is_equal = chip.is_equal(layouter.namespace(|| "a==b"), &a, &b)?;
+let is_greater = chip.is_greater(layouter.namespace(|| "a>b"), &a, &b, 32)?;
+```
+
+**Important:** Ordering comparisons (>, <, >=, <=) require both values to be in [0, 2^bits). The range checks are performed internally.
+
+---
+
 ## Common Patterns
 
 ### Pattern 1: Single Range Size
@@ -500,6 +776,7 @@ let val_8: RangeChecked<F, 8> = val_32.narrow(&config_8, &mut layouter)?;
 
 ## Version History
 
+- **v0.4.0** (2025-10-12) - Added `RangeCheckStrategy`, `ComparisonConfig/Chip`, `configure_with_threshold()`, `load_up_to()`, proof size optimization
 - **v0.3.0** - Added `RangeChecked` type, composable cells, narrowing/widening
 - **v0.2.0** - Added `RangeCheckManager`, auto-selection
 - **v0.1.0** - Initial release with lookup and bit decomposition
@@ -510,8 +787,8 @@ let val_8: RangeChecked<F, 8> = val_32.narrow(&config_8, &mut layouter)?;
 
 ## See Also
 
-- **[QUICKSTART.md](QUICKSTART.md)** - 5-minute introduction
+- **[QUICKSTART.md](RANGE_CHECK_QUICKSTART.md)** - 5-minute introduction
 - **[RANGE_CHECK_OVERVIEW.md](RANGE_CHECK_OVERVIEW.md)** - Complete guide with internals
 - **[CHANGELOG.md](CHANGELOG.md)** - Version history and migration guides
 
-**Questions?** Check the [Common Pitfalls](QUICKSTART.md#common-pitfalls) section.
+**Questions?** Check the [Common Pitfalls](RANGE_CHECK_QUICKSTART.md#common-pitfalls) section.

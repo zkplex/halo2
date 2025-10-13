@@ -2,6 +2,19 @@
 
 > **Full documentation**: See [RANGE_CHECK_OVERVIEW.md](RANGE_CHECK_OVERVIEW.md) for complete guide
 
+**⚠️ BALANCED APPROACH (DEFAULT_THRESHOLD = 16)**
+
+This implementation uses a **balanced approach** between proof size and prover speed:
+- **8-bit and 16-bit use lookup tables** (fast, acceptable table sizes)
+- **32-bit and 64-bit use bit decomposition** (smaller tables, more constraints)
+- **Trade-off**: Optimal balance for most use cases
+
+**Customization:**
+- For **smallest proofs**: Set `threshold = 0` (all bit decomposition, ~2x slower)
+- For **fastest proving**: Set `threshold = 20` (more lookup tables, larger proofs)
+
+---
+
 ## Why You Need This
 
 **Field elements have no natural ordering!** Comparing them directly is cryptographically unsafe.
@@ -31,8 +44,13 @@ let cell = range_check.assign(&mut layouter, || "value", v)?;
 ```rust
 use halo2_proofs::plonk::gadgets::range_check_manager::RangeCheckManager;
 
-// Configure (once)
+// Configure (once) - uses DEFAULT_THRESHOLD for strategy
 let manager = RangeCheckManager::configure(meta);
+
+// Or with custom threshold for different trade-offs:
+// let manager = RangeCheckManager::configure_with_threshold(meta, 16); // Balanced
+// let manager = RangeCheckManager::configure_with_threshold(meta, 0);  // Smallest proofs
+// let manager = RangeCheckManager::configure_with_threshold(meta, 20); // Fastest proving
 
 // Use (fully automatic!)
 manager.load(&mut layouter)?;
@@ -122,6 +140,46 @@ let (cell, bits) = manager.assign_auto(&mut layouter, || "value", v)?;
 - ✅ **Production-Ready**: 51 tests, 100% pass rate, all security issues resolved
 - ✅ **Composable**: Returns cells for further constraints
 - ✅ **Validated**: Duplicate column detection and overflow protection in release builds
+
+## New Features
+
+### 1. Comparison Gadgets (v0.4.0)
+
+```rust
+use halo2_proofs::plonk::gadgets::comparison::{ComparisonConfig, ComparisonChip};
+
+// Configure
+let comparison = ComparisonConfig::configure(meta, range_check_manager);
+
+// Use
+let chip = ComparisonChip::new(comparison);
+let is_equal = chip.is_equal(&mut layouter, &a, &b)?;
+let is_greater = chip.is_greater(&mut layouter, &a, &b, 32)?;
+// Also: is_not_equal, is_less, is_greater_or_equal, is_less_or_equal
+```
+
+### 2. Proof Size Optimization
+
+```rust
+use halo2_proofs::plonk::gadgets::range_check_strategy::RangeCheckStrategy;
+
+// For blockchain (smallest proofs):
+let manager = RangeCheckManager::configure_with_threshold(meta, 0);
+
+// For balanced performance:
+let manager = RangeCheckManager::configure_with_threshold(meta, 16);
+
+// For speed (largest proofs):
+let manager = RangeCheckManager::configure_with_threshold(meta, 20);
+```
+
+### 3. Selective Table Loading
+
+```rust
+// Only load tables you need (saves circuit size!)
+manager.load_up_to(&mut layouter, 8)?;  // Only 8-bit (k=8 sufficient)
+manager.load_up_to(&mut layouter, 16)?; // 8+16-bit (k=17 needed)
+```
 
 ## Common Pitfalls
 

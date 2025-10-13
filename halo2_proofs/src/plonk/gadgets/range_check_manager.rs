@@ -153,6 +153,7 @@ impl RangeCheckManager {
     ///
     /// This creates range checks for: 8, 16, 32, and 64 bits.
     /// Each range check uses its own advice column to avoid lookup conflicts.
+    /// Uses the default threshold (16 bits) for automatic selection.
     ///
     /// # Arguments
     ///
@@ -165,6 +166,35 @@ impl RangeCheckManager {
     /// ```
     pub fn configure<F: PrimeField>(
         meta: &mut ConstraintSystem<F>,
+    ) -> Self {
+        Self::configure_with_threshold(meta, 16) // Default: balanced (auto)
+    }
+
+    /// Configure range check manager with custom threshold.
+    ///
+    /// This creates range checks for: 8, 16, 32, and 64 bits,
+    /// and applies the threshold to determine which uses lookup vs bit decomposition.
+    ///
+    /// # Arguments
+    ///
+    /// * `meta` - The constraint system
+    /// * `threshold` - Threshold for lookup vs bit decomposition:
+    ///   - 0 = always use bit decomposition (smallest proofs)
+    ///   - 16 = balanced (default)
+    ///   - 20 = prefer lookup tables (fastest proving)
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // Bit decomposition for all (smallest proofs)
+    /// let manager = RangeCheckManager::configure_with_threshold(meta, 0);
+    ///
+    /// // Lookup for all (fastest proving)
+    /// let manager = RangeCheckManager::configure_with_threshold(meta, 20);
+    /// ```
+    pub fn configure_with_threshold<F: PrimeField>(
+        meta: &mut ConstraintSystem<F>,
+        threshold: usize,
     ) -> Self {
         // Create separate columns for each bit size to avoid lookup conflicts
         let col_8bit = meta.advice_column();
@@ -187,12 +217,12 @@ impl RangeCheckManager {
             col_8bit, col_16bit, col_32bit, col_64bit
         );
 
-        // Create range checks for common sizes
-        // Each will automatically pick lookup or bit decomposition
-        let range_8bit = RangeCheckConfig::configure(meta, col_8bit, 8);
-        let range_16bit = RangeCheckConfig::configure(meta, col_16bit, 16);
-        let range_32bit = RangeCheckConfig::configure(meta, col_32bit, 32);
-        let range_64bit = RangeCheckConfig::configure(meta, col_64bit, 64);
+        // Create range checks for common sizes with custom threshold
+        // The threshold determines if each uses lookup or bit decomposition
+        let range_8bit = RangeCheckConfig::configure_with_threshold(meta, col_8bit, 8, threshold);
+        let range_16bit = RangeCheckConfig::configure_with_threshold(meta, col_16bit, 16, threshold);
+        let range_32bit = RangeCheckConfig::configure_with_threshold(meta, col_32bit, 32, threshold);
+        let range_64bit = RangeCheckConfig::configure_with_threshold(meta, col_64bit, 64, threshold);
 
         Self {
             col_8bit,
@@ -261,6 +291,88 @@ impl RangeCheckManager {
             eprintln!("Failed to load 64-bit range check table");
             e
         })?;
+
+        Ok(())
+    }
+
+    /// Load only specific range tables based on maximum required bit size.
+    ///
+    /// This is an optimization for circuits where you know the maximum value size
+    /// and want to avoid loading unnecessary large tables.
+    ///
+    /// **Key optimization**: If your circuit only uses 8-bit values, you only need
+    /// to load the 256-row table, not the 65K-row 16-bit table!
+    ///
+    /// # Arguments
+    ///
+    /// * `layouter` - The layouter
+    /// * `max_bits` - Maximum bit size needed (must be 8, 16, 32, or 64)
+    ///
+    /// # Example
+    ///
+    /// ```ignore
+    /// // Circuit only uses values up to 255
+    /// manager.load_up_to(&mut layouter, 8)?;  // Only loads 8-bit table (256 rows)
+    ///
+    /// // Circuit uses values up to 65535
+    /// manager.load_up_to(&mut layouter, 16)?;  // Loads 8-bit + 16-bit tables
+    ///
+    /// // Circuit uses larger values
+    /// manager.load_up_to(&mut layouter, 32)?;  // Loads 8, 16, 32-bit tables
+    /// ```
+    ///
+    /// # Performance Impact
+    ///
+    /// | max_bits | Tables Loaded | Total Rows | k_min |
+    /// |----------|---------------|------------|-------|
+    /// | 8        | 8-bit         | 256        | 8     |
+    /// | 16       | 8, 16-bit     | 65,792     | 17    |
+    /// | 32       | 8, 16, 32-bit | 65,794     | 17    |
+    /// | 64       | All 4         | 65,796     | 17    |
+    ///
+    /// **Key savings**: Using max_bits=8 allows k=8 instead of k=17!
+    /// This reduces proof generation time significantly for simple circuits.
+    pub fn load_up_to<F: PrimeField>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        max_bits: usize,
+    ) -> Result<(), Error> {
+        // Validate max_bits
+        assert!(
+            matches!(max_bits, 8 | 16 | 32 | 64),
+            "max_bits must be 8, 16, 32, or 64, got {}",
+            max_bits
+        );
+
+        // Always load 8-bit (it's small and commonly used)
+        self.range_8bit.load(layouter).map_err(|e| {
+            eprintln!("Failed to load 8-bit range check table");
+            e
+        })?;
+
+        // Load 16-bit only if needed
+        if max_bits >= 16 {
+            self.range_16bit.load(layouter).map_err(|e| {
+                eprintln!("Failed to load 16-bit range check table");
+                e
+            })?;
+        }
+
+        // Load 32-bit only if needed
+        if max_bits >= 32 {
+            self.range_32bit.load(layouter).map_err(|e| {
+                eprintln!("Failed to load 32-bit range check table");
+                e
+            })?;
+        }
+
+        // Load 64-bit only if needed
+        if max_bits >= 64 {
+            self.range_64bit.load(layouter).map_err(|e| {
+                eprintln!("Failed to load 64-bit range check table");
+                e
+            })?;
+        }
 
         Ok(())
     }

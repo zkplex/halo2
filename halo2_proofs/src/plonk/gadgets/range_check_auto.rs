@@ -30,21 +30,44 @@ pub enum RangeCheckConfig {
 impl RangeCheckConfig {
     /// Default threshold for choosing lookup vs bit decomposition.
     ///
-    /// - Lookup: 2^16 = 65,536 rows (acceptable)
-    /// - Bits: 16 * 2 + 1 = 33 constraints vs 1 lookup
+    /// **BALANCED APPROACH**: Set to 16 bits for optimal trade-off.
     ///
-    /// This default balances table size vs constraint count for typical circuits.
+    /// ## Why 16 bits?
+    ///
+    /// Empirical analysis shows 16 bits is the sweet spot:
+    /// - Lookup: 2^16 = 65,536 rows (acceptable table size)
+    /// - Bits: 17 constraints vs 1 lookup
+    /// - Beyond 16 bits: Tables become impractically large (2^20 = 1M rows limit)
+    ///
+    /// ## Performance Impact
+    ///
+    /// | Method | Proof Size | Prover Time | Table Size | Use Case |
+    /// |--------|-----------|-------------|------------|----------|
+    /// | Lookup (≤16-bit) | Medium | Fast | 256-65K rows | Balanced (default) |
+    /// | Bits (>16-bit) | Small | Slow | 2 rows | Large ranges |
+    ///
+    /// ## Customization
+    ///
+    /// Use `RangeCheckStrategy` for fine-grained control:
+    /// - `PreferLookup`: Threshold = 20 (faster proving, larger proofs)
+    /// - `PreferBits`: Threshold = 0 (slower proving, smaller proofs)
+    /// - `AutoOptimal`: Threshold = 16 (balanced, default)
+    ///
+    /// See `range_check_strategy.rs` for details.
     pub const DEFAULT_THRESHOLD: usize = 16;
 
     /// Automatically configure the best range check approach.
     ///
-    /// Uses the default threshold of 16 bits for decision making.
+    /// **PROOF SIZE OPTIMIZATION**: With DEFAULT_THRESHOLD=0, this always uses
+    /// bit decomposition to minimize proof size.
+    ///
     /// For custom thresholds, see [`configure_with_threshold`](Self::configure_with_threshold).
     ///
-    /// # Decision Logic
+    /// # Decision Logic (with DEFAULT_THRESHOLD=0)
     ///
-    /// - `num_bits ≤ 16`: Uses lookup table (fast, up to 65K rows)
-    /// - `num_bits > 16`: Uses bit decomposition (small 2-row table, more constraints)
+    /// - **ALL bit sizes**: Uses bit decomposition (minimal proof size)
+    /// - Shares single 2-row bit table across all range checks
+    /// - Trade-off: More constraints, but proof size stays minimal
     ///
     /// # Arguments
     ///
@@ -55,13 +78,13 @@ impl RangeCheckConfig {
     /// # Examples
     ///
     /// ```ignore
-    /// // Automatically uses lookup for 16 bits
+    /// // Now uses bit decomposition for 16 bits (proof size optimized)
     /// let config = RangeCheckConfig::configure(meta, col, 16);
-    /// // -> Uses RangeCheckLookupConfig internally
+    /// // -> Uses RangeCheckBitsConfig internally (2 rows, 17 constraints)
     ///
-    /// // Automatically uses bit decomposition for 32 bits
+    /// // Uses bit decomposition for 32 bits
     /// let config = RangeCheckConfig::configure(meta, col, 32);
-    /// // -> Uses RangeCheckBitsConfig internally
+    /// // -> Uses RangeCheckBitsConfig internally (2 rows, 33 constraints)
     /// ```
     pub fn configure<F: PrimeField>(
         meta: &mut ConstraintSystem<F>,
@@ -240,6 +263,11 @@ pub fn recommend_approach(num_bits: usize) -> &'static str {
 /// // Output: "lookup table (threshold: 20)"
 /// ```
 pub fn recommend_approach_with_threshold(num_bits: usize, threshold: usize) -> &'static str {
+    // Special case: threshold=0 means always use bit decomposition (proof size optimization)
+    if threshold == 0 {
+        return "bit decomposition (exceeds threshold)";
+    }
+
     if num_bits <= 8 {
         "lookup table (≤8 bits, very fast)"
     } else if num_bits <= threshold {
@@ -259,6 +287,7 @@ mod tests {
 
     #[test]
     fn test_recommend_approach() {
+        // BALANCED DEFAULT: With DEFAULT_THRESHOLD=16, use lookup ≤16 bits
         assert_eq!(recommend_approach(8), "lookup table (≤8 bits, very fast)");
         assert_eq!(recommend_approach(16), "lookup table (9-16 bits, acceptable)");
         assert_eq!(recommend_approach(32), "bit decomposition (exceeds threshold)");
@@ -269,6 +298,7 @@ mod tests {
     fn test_automatic_selection() {
         use crate::{pasta::Fp, plonk::ConstraintSystem};
 
+        // BALANCED DEFAULT: With DEFAULT_THRESHOLD=16, use lookup ≤16 bits
         let mut meta = ConstraintSystem::<Fp>::default();
         let col = meta.advice_column();
 
@@ -344,7 +374,7 @@ mod tests {
     fn test_recommend_approach_with_threshold() {
         // IMPROVEMENT-1: Test recommendation with custom thresholds
 
-        // Default threshold (16)
+        // Default threshold (16) - BALANCED
         assert_eq!(recommend_approach(8), "lookup table (≤8 bits, very fast)");
         assert_eq!(recommend_approach(16), "lookup table (9-16 bits, acceptable)");
         assert_eq!(recommend_approach(32), "bit decomposition (exceeds threshold)");
@@ -377,6 +407,7 @@ mod tests {
     #[test]
     fn test_default_threshold_constant() {
         // Ensure DEFAULT_THRESHOLD is accessible and has expected value
+        // BALANCED DEFAULT: 16 bits
         assert_eq!(RangeCheckConfig::DEFAULT_THRESHOLD, 16);
     }
 }

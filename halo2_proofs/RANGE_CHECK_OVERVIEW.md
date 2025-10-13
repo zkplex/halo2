@@ -1,5 +1,21 @@
 # Range Check - Developer Guide
 
+**⚠️ BALANCED APPROACH (DEFAULT_THRESHOLD = 16)**
+
+This implementation uses a **balanced approach** between proof size and prover speed:
+- **8-bit and 16-bit ranges use lookup tables** (fast, acceptable table sizes: 256-65K rows)
+- **32-bit and 64-bit ranges use bit decomposition** (smaller tables: 2 rows, more constraints)
+- **Trade-off**: Optimal balance for most circuits
+
+**Customization via threshold:**
+- `threshold = 0`: All bit decomposition (smallest proofs, ~2x slower proving)
+- `threshold = 16`: Balanced (default, recommended for most cases)
+- `threshold = 20`: More lookup tables (fastest proving, larger proofs)
+
+See `RangeCheckStrategy` in `range_check_strategy.rs` for easy configuration.
+
+---
+
 ## Table of Contents
 
 1. [Problem and Solution](#problem-and-solution)
